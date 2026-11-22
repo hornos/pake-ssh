@@ -1,0 +1,48 @@
+[package]
+name = "pake-ssh"
+version = "0.1.0"
+edition = "2021"
+description = "Ad-hoc P2P SSH sessions authenticated by a one-time 3-word PAKE code, over untrusted public relays"
+license = "MIT OR Apache-2.0"
+rust-version = "1.85"
+
+[dependencies]
+# CLI & error handling
+clap = { version = "4", features = ["derive"] }
+thiserror = "2"
+anyhow = "1"
+
+# Async runtime
+tokio = { version = "1", features = ["full"] }
+futures-util = { version = "0.3", default-features = false, features = ["std", "sink"] }
+
+# Serde
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+# PAKE & symmetric crypto
+spake2 = "0.4"
+hkdf = "0.12"
+sha2 = "0.10"
+hmac = "0.12"
+chacha20poly1305 = "0.10"
+subtle = "2"
+rand = "0.10"
+hex = "0.4"
+
+# P2P NAT traversal
+iroh = "1.5"
+
+# Public signaling (Nostr) adapters
+tokio-tungstenite = { version = "0.30", features = ["rustls-tls-webpki-roots"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+webpki-roots = "0.26"
+secp256k1 = { version = "0.33", features = ["rand", "global-context"] }
+
+# Misc
+whoami = "2"
+
+[profile.release]
+lto = "thin"
+strip = true
+codegen-units = 1

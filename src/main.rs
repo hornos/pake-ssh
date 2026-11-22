@@ -1,0 +1,147 @@
+//! CLI entry point: argument dispatch, exit codes, runtime bootstrap.
+
+use clap::Parser as _;
+use pake_ssh::cli::{Cli, Cmd, SignalingMode};
+use pake_ssh::error::{AppError, Result};
+use pake_ssh::session::{ConnectOpts, ServeOpts, StrictHostKey};
+use pake_ssh::signaling::{nostr, SignalingFactory};
+use std::time::Duration;
+
+fn main() {
+    let cli = Cli::parse();
+    let code = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("tokio runtime")
+        .block_on(run(cli));
+    std::process::exit(code);
+}
+
+async fn run(cli: Cli) -> i32 {
+    match dispatch(cli).await {
+        Ok(()) => 0,
+        Err(e) => {
+            eprintln!("pake-ssh: {e}");
+            e.exit_code()
+        }
+    }
+}
+
+async fn dispatch(cli: Cli) -> Result<()> {
+    match cli.cmd {
+        // No subcommand: double-click QuickSupport GUI launch (spec §2.1).
+        None => gui_stub(),
+        Some(Cmd::Serve(args)) => serve_cmd(args).await,
+        Some(Cmd::Connect(args)) => connect_cmd(args).await,
+        Some(Cmd::Proxy(args)) => pake_ssh::proxy::run(&args.unix),
+    }
+}
+
+/// GUI is milestone M3; until then the default launch explains the CLI path.
+fn gui_stub() -> Result<()> {
+    eprintln!("pake-ssh: the QuickSupport GUI (milestone M3) is not built yet.");
+    eprintln!();
+    eprintln!("  to share access:   pake-ssh serve");
+    eprintln!("  to connect:        pake-ssh connect <CODE>");
+    Err(AppError::Runtime(
+        "GUI mode unavailable in this build — use the serve/connect subcommands".into(),
+    ))
+}
+
+/// Resolve the signaling relay URLs from `--relay` overrides or defaults.
+fn relay_urls(overrides: &[String]) -> Result<Vec<String>> {
+    if overrides.is_empty() {
+        Ok(pake_ssh::signaling::DEFAULT_RELAYS
+            .iter()
+            .map(|s| s.to_string())
+            .collect())
+    } else {
+        for url in overrides {
+            if !url.starts_with("ws://") && !url.starts_with("wss://") {
+                return Err(AppError::Usage(format!(
+                    "--relay `{url}` must be a ws:// or wss:// URL"
+                )));
+            }
+        }
+        Ok(overrides.to_vec())
+    }
+}
+
+/// Build the signaling factory for the requested mode.
+fn signaling_factory(
+    mode: SignalingMode,
+    relays: &[String],
+) -> Result<Box<dyn SignalingFactory>> {
+    match mode {
+        SignalingMode::Nostr => Ok(Box::new(nostr::NostrFactory::new(relay_urls(relays)?))),
+        SignalingMode::Wormhole | SignalingMode::Hybrid => Err(AppError::Runtime(
+            "wormhole / hybrid signaling adapters land in milestone M1b — use --signaling nostr"
+                .into(),
+        )),
+    }
+}
+
+async fn serve_cmd(args: pake_ssh::cli::ServeArgs) -> Result<()> {
+    if args.auto_accept && args.require_consent {
+        return Err(AppError::Usage(
+            "--auto-accept and --require-consent are mutually exclusive".into(),
+        ));
+    }
+    let target = resolve_target(&args.target)?;
+    let factory = signaling_factory(args.signaling, &args.relays)?;
+    let opts = ServeOpts {
+        backend: args.backend,
+        target,
+        words: args.words,
+        ttl: Duration::from_secs(args.ttl),
+        no_relay: args.no_relay,
+        iroh_relay: args.iroh_relay.clone(),
+        keep_alive: args.keep_alive,
+        json: args.json,
+        // CLI serve is unattended by default; the GUI will default to on.
+        require_consent: args.require_consent,
+        fixed_code: None,
+    };
+    pake_ssh::session::serve(&opts, factory.as_ref()).await
+}
+
+async fn connect_cmd(args: pake_ssh::cli::ConnectArgs) -> Result<()> {
+    let strict_host_key = match args.strict_host_key.as_str() {
+        "no" => StrictHostKey::No,
+        "accept-new" => StrictHostKey::AcceptNew,
+        "yes" => StrictHostKey::Yes,
+        other => {
+            return Err(AppError::Usage(format!(
+                "--strict-host-key `{other}` must be one of: no, accept-new, yes"
+            )))
+        }
+    };
+    let factory = signaling_factory(args.signaling, &args.relays)?;
+    let opts = ConnectOpts {
+        code: args.code,
+        no_relay: args.no_relay,
+        iroh_relay: args.iroh_relay.clone(),
+        ssh_bin: args.ssh_bin,
+        local_port: args.local_port,
+        strict_host_key,
+        user: args.user,
+        ssh_args: args.ssh_args,
+    };
+    pake_ssh::session::connect(&opts, factory.as_ref()).await
+}
+
+/// `--target` / default sshd endpoint, resolved to a SocketAddr.
+fn resolve_target(target: &str) -> Result<std::net::SocketAddr> {
+    use std::net::ToSocketAddrs;
+
+    let candidate = if target.contains(':') {
+        target.to_string()
+    } else {
+        format!("{target}:22")
+    };
+    candidate
+        .to_socket_addrs()
+        .map_err(|e| AppError::Usage(format!("--target `{target}`: {e}")))?
+        .next()
+        .ok_or_else(|| AppError::Usage(format!("--target `{target}` did not resolve")))
+}

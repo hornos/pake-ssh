@@ -1,0 +1,828 @@
+//! `serve` and `connect` session orchestration (spec §4.2, §4.3, §5.3, §6).
+
+use crate::backend::{self, Backend, BackendMode};
+use crate::code::PakeCode;
+use crate::crypto::{
+    self, aead_open, aead_seal, ct_eq, derive_session_keys, mac_connect, mac_serve,
+    stream_bind_token, Nonce128,
+};
+use crate::error::{AppError, Result};
+use crate::protocol::{
+    decode_msg, Inbound, Msg1, Msg2, Msg3, PeerPayload, PROTOCOL_VERSION,
+};
+use crate::signaling::{ReceivedMsg, Signaling, SignalingFactory};
+use crate::transport;
+use iroh::endpoint::{RecvStream, SendStream};
+use spake2::{Ed25519Group, Identity, Password, Spake2};
+use std::collections::HashSet;
+use std::net::SocketAddr;
+use std::time::{Duration, Instant};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
+
+/// SPAKE2 identity strings binding the exchange to this protocol
+/// (`idA` = connect side, `idB` = serve side).
+const ID_A: &[u8] = b"pake-ssh/connect/v1";
+const ID_B: &[u8] = b"pake-ssh/serve/v1";
+
+/// How long `serve` waits for at least one signaling relay.
+const SIGNALING_READY: Duration = Duration::from_secs(15);
+/// Default window the `connect` side waits for Msg1 candidates.
+const MSG1_WAIT: Duration = Duration::from_secs(45);
+/// Grace period after the first Msg1 to collect fresher candidates.
+const MSG1_COLLECT_GRACE: Duration = Duration::from_secs(2);
+/// Per-candidate wait for Msg3 (a dead/stale Msg1 times out and we try the
+/// next freshest one; a MAC failure instead is a hard bailout).
+const MSG3_WAIT: Duration = Duration::from_secs(20);
+/// Max Msg1 candidates the client will try (guards against stale rooms).
+const MAX_ATTEMPTS: usize = 3;
+/// How long the client waits for its local `ssh` to attach to the ingress.
+const INGRESS_ACCEPT_TIMEOUT: Duration = Duration::from_secs(30);
+
+// ---------------------------------------------------------------------------
+// serve
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+pub struct ServeOpts {
+    pub backend: BackendMode,
+    pub target: SocketAddr,
+    pub words: usize,
+    pub ttl: Duration,
+    pub no_relay: bool,
+    pub iroh_relay: Option<String>,
+    pub keep_alive: bool,
+    pub json: bool,
+    pub require_consent: bool,
+    /// Test/embedding hook: serve an externally chosen code instead of
+    /// generating one (production always passes `None`).
+    pub fixed_code: Option<PakeCode>,
+}
+
+pub async fn serve(opts: &ServeOpts, factory: &dyn SignalingFactory) -> Result<()> {
+    let backend = backend::resolve(opts.backend, &opts.target.to_string())?;
+    if matches!(backend, Backend::Builtin) {
+        // M2 milestone: in-memory `russh` server. Until then be explicit.
+        return Err(AppError::Runtime(
+            "no local sshd is listening and the built-in ephemeral SSH server \
+             (russh, milestone M2) is not implemented in this build yet — \
+             install/enable OpenSSH server or point --target at one"
+                .into(),
+        ));
+    }
+    let Backend::System(target) = backend else {
+        unreachable!("builtin backend rejected before serve_once")
+    };
+
+    loop {
+        serve_once(opts, factory, target).await?;
+        if !opts.keep_alive {
+            return Ok(());
+        }
+        // --keep-alive: rotate to a fresh slot + code for the next session
+        emit(
+            opts.json,
+            "rotating",
+            serde_json::json!({"event": "rotating", "note": "generating a fresh slot and code"}),
+            "generating a fresh slot and code for the next session...",
+        );
+    }
+}
+
+async fn serve_once(
+    opts: &ServeOpts,
+    factory: &dyn SignalingFactory,
+    target: SocketAddr,
+) -> Result<()> {
+    let deadline = Instant::now() + opts.ttl;
+
+    // 1. one-time code + signaling room
+    let code = match &opts.fixed_code {
+        Some(fixed) => fixed.clone(),
+        None => PakeCode::generate(opts.words)?,
+    };
+    let mut sig = factory.make(code.slot);
+    sig.wait_ready(SIGNALING_READY).await?;
+
+    // 2. ephemeral iroh endpoint (throwaway key per session)
+    let ep = transport::make_endpoint(opts.no_relay, opts.iroh_relay.as_deref()).await?;
+    let my_addr = transport::endpoint_addr(&ep).await?;
+
+    // 3. SPAKE2 (serve plays side B): publish Msg1 with our blinded point.
+    let (spake_b, x_star) = Spake2::<Ed25519Group>::start_b(
+        &Password::new(code.password()),
+        &Identity::new(ID_A),
+        &Identity::new(ID_B),
+    );
+    let serve_nonce: Nonce128 = rand::random();
+    let msg1 = Msg1 {
+        v: PROTOCOL_VERSION,
+        role: "serve".into(),
+        serve_nonce: hex::encode(serve_nonce),
+        x_star: hex::encode(&x_star),
+    };
+    sig.publish(&serde_json::to_string(&msg1)?).await?;
+
+    let username = current_username();
+    emit(
+        opts.json,
+        "ready",
+        serde_json::json!({
+            "event": "ready",
+            "code": code.to_string(),
+            "user": username,
+            "backend": "system",
+            "target": target.to_string(),
+            "expires_in": opts.ttl.as_secs(),
+        }),
+        &format!(
+            "pake-ssh {VERSION} — share this one-time code:\n\n    {}\n\n    user: {username}   \
+             backend: system sshd ({target})\n    expires in {}s\nwaiting for incoming connection...",
+            code,
+            opts.ttl.as_secs(),
+        ),
+    );
+
+    // 4. wait for a single Msg2 candidate (spec: hard single-attempt).
+    let msg2 = loop {
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            return Err(AppError::Signaling(format!(
+                "TTL of {}s expired before a helper connected",
+                opts.ttl.as_secs()
+            )));
+        };
+        match tokio::time::timeout(remaining, sig.recv()).await {
+            Err(_) => {
+                return Err(AppError::Signaling(format!(
+                    "TTL of {}s expired before a helper connected",
+                    opts.ttl.as_secs()
+                )))
+            }
+            Ok(None) => {
+                return Err(AppError::Signaling("lost all signaling relays".into()))
+            }
+            Ok(Some(ReceivedMsg { content, .. })) => match decode_msg(&content) {
+                Ok(Inbound::M2(m2)) => break m2,
+                // Our own Msg1 echoes and unrelated events are ignored.
+                Ok(_) => continue,
+                Err(_) => continue,
+            },
+        }
+    };
+
+    // 5. derive keys, verify key confirmation (constant time, one attempt).
+    let connect_nonce = msg2.nonce_bytes()?;
+    let y_star = msg2.y_star_bytes()?;
+    let shared = spake_b.finish(&y_star)?;
+    let keys = derive_session_keys(&shared, &serve_nonce, &connect_nonce, &x_star, &y_star);
+    let expected = mac_connect(&keys, &serve_nonce, &x_star, &connect_nonce, &y_star);
+    if !ct_eq(&expected, &msg2.mac_connect_bytes()?) {
+        // Hard bailout: wrong code or active MITM guess. Never retry.
+        return Err(AppError::Auth(
+            "key confirmation failed — wrong code or tampering; aborting (single-attempt bailout)"
+                .into(),
+        ));
+    }
+    let peer: PeerPayload = serde_json::from_slice(&aead_open(
+        &keys.k_sig_aead,
+        &msg2.enc_addr_connect_bytes()?,
+    )?)
+    .map_err(|e| AppError::Auth(format!("peer payload undecodable: {e}")))?;
+
+    emit(
+        opts.json,
+        "connecting",
+        serde_json::json!({
+            "event": "connecting",
+            "peer_user": peer.username,
+            "peer_os": peer.os,
+            "peer_backend": peer.backend,
+        }),
+        &format!("authenticated helper: {} ({})", peer.username, peer.os),
+    );
+
+    // 6. optional explicit consent before attaching the shell.
+    if opts.require_consent && !consent_prompt(&peer).await? {
+        return Err(AppError::Auth("user rejected the incoming session".into()));
+    }
+
+    // 7. Msg3: our confirmation MAC + encrypted endpoint & metadata.
+    let my_payload = PeerPayload {
+        endpoint_addr: my_addr,
+        username: username.clone(),
+        os: current_os(),
+        backend: "system".into(),
+        host_key_fp: None,
+    };
+    let msg3 = Msg3 {
+        v: PROTOCOL_VERSION,
+        role: "serve".into(),
+        mac_serve: hex::encode(mac_serve(&keys, &expected)),
+        enc_payload_serve: hex::encode(aead_seal(
+            &keys.k_sig_aead,
+            &serde_json::to_vec(&my_payload)?,
+        )),
+    };
+    sig.publish(&serde_json::to_string(&msg3)?).await?;
+    sig.close();
+
+    // 8. accept the P2P QUIC connection and verify the stream-binding token.
+    let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+        return Err(AppError::Signaling(format!(
+            "TTL of {}s expired before the P2P connection completed",
+            opts.ttl.as_secs()
+        )));
+    };
+    let conn = tokio::time::timeout(remaining, async {
+        let incoming = ep
+            .accept()
+            .await
+            .ok_or_else(|| AppError::Traversal("no incoming connection".into()))?;
+        let connecting = incoming
+            .accept()
+            .map_err(|e| AppError::Traversal(format!("accept: {e}")))?;
+        connecting
+            .await
+            .map_err(|e| AppError::Traversal(format!("quic handshake: {e}")))
+    })
+    .await
+    .map_err(|_| {
+        AppError::Signaling(format!(
+            "TTL of {}s expired before the P2P connection completed",
+            opts.ttl.as_secs()
+        ))
+    })??;
+
+    let (quic_send, mut quic_recv) = conn
+        .accept_bi()
+        .await
+        .map_err(|e| AppError::Traversal(format!("accept_bi: {e}")))?;
+
+    let mut bind = [0u8; 32];
+    quic_recv
+        .read_exact(&mut bind)
+        .await
+        .map_err(|e| AppError::Auth(format!("stream closed before bind token: {e}")))?;
+    if !ct_eq(&bind, &stream_bind_token(&keys.k_quic_psk)) {
+        conn.close(1u8.into(), b"pake-ssh: bind token mismatch");
+        return Err(AppError::Auth(
+            "QUIC stream-binding token mismatch — the peer did not complete the PAKE exchange"
+                .into(),
+        ));
+    }
+
+    let session_start = Instant::now();
+    emit(
+        opts.json,
+        "connected",
+        serde_json::json!({
+            "event": "connected",
+            "peer_user": peer.username,
+            "transport": if opts.no_relay { "direct" } else { "p2p-or-relay" },
+        }),
+        &format!("session connected — bridging to {target}"),
+    );
+
+    // 9. bridge the authenticated QUIC stream to the local sshd.
+    let tcp = tokio::net::TcpStream::connect(target)
+        .await
+        .map_err(|e| AppError::Backend(format!("local sshd {target} refused: {e}")))?;
+    tcp.set_nodelay(true).ok();
+
+    let res = bridge_bidir(quic_recv, quic_send, Box::new(tcp), "serve").await;
+    emit(
+        opts.json,
+        "disconnected",
+        serde_json::json!({
+            "event": "disconnected",
+            "duration_secs": session_start.elapsed().as_secs(),
+        }),
+        &format!(
+            "session ended after {}s",
+            session_start.elapsed().as_secs()
+        ),
+    );
+    // Gracefully retire the endpoint (also stops iroh's background tasks).
+    ep.close().await;
+    res
+}
+
+/// Terminal consent prompt (spec §2.3): `--require-consent` / GUI default.
+async fn consent_prompt(peer: &PeerPayload) -> Result<bool> {
+    use tokio::io::AsyncBufReadExt;
+    eprintln!();
+    eprintln!("=== Incoming SSH Session Request ===");
+    eprintln!("A helper has authenticated with your one-time PAKE code.");
+    eprintln!("Connection type: Direct P2P (Encrypted QUIC)");
+    eprintln!();
+    eprintln!("  helper: {} ({})", peer.username, peer.os);
+    eprintln!();
+    eprintln!("Allow shell access? [y/N]");
+    let mut line = String::new();
+    tokio::io::BufReader::new(tokio::io::stdin())
+        .read_line(&mut line)
+        .await?;
+    let answer = line.trim().to_lowercase();
+    Ok(answer == "y" || answer == "yes")
+}
+
+// ---------------------------------------------------------------------------
+// connect
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+pub struct ConnectOpts {
+    pub code: String,
+    pub no_relay: bool,
+    pub iroh_relay: Option<String>,
+    pub ssh_bin: String,
+    pub local_port: u16,
+    pub strict_host_key: StrictHostKey,
+    pub user: Option<String>,
+    pub ssh_args: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StrictHostKey {
+    /// Ephemeral host keys: no checking, nothing recorded.
+    No,
+    /// Record on first use (`StrictHostKeyChecking=accept-new`).
+    AcceptNew,
+    /// Fail on unknown host keys (`StrictHostKeyChecking=yes`).
+    Yes,
+}
+
+pub async fn connect(opts: &ConnectOpts, factory: &dyn SignalingFactory) -> Result<()> {
+    let code = PakeCode::parse(&opts.code)?;
+    let mut sig = factory.make(code.slot);
+    sig.wait_ready(SIGNALING_READY).await?;
+
+    // Ephemeral iroh endpoint (throwaway key per session).
+    let ep = transport::make_endpoint(opts.no_relay, opts.iroh_relay.as_deref()).await?;
+    let my_addr = transport::endpoint_addr(&ep).await?;
+
+    eprintln!(
+        "pake-ssh: waiting for a host advertising code {}...",
+        code
+    );
+
+    // 1. Collect Msg1 candidates (freshest first). Msg1s from dead sessions
+    //    in the same 10-minute bucket can still be on the relays; we try the
+    //    newest first and fall through on timeouts — but a MAC mismatch is a
+    //    hard, final bailout per spec.
+    let candidates = collect_msg1(&mut sig, MSG1_WAIT).await?;
+
+    let mut last_timeout: Option<AppError> = None;
+    for m1 in candidates.iter().take(MAX_ATTEMPTS) {
+        match dial(&code, &ep, my_addr.clone(), &mut sig, m1).await {
+            Ok((conn, keys, peer)) => {
+                // Signaling is done: close all public relay websockets now.
+                sig.close();
+                let res = client_session(opts, &ep, conn, keys, peer).await;
+                ep.close().await;
+                return res;
+            }
+            Err(AppError::Auth(msg)) => return Err(AppError::Auth(msg)),
+            Err(e @ AppError::Signaling(_)) => {
+                last_timeout = Some(e);
+                continue;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    ep.close().await;
+    Err(last_timeout.unwrap_or_else(|| {
+        AppError::Signaling("no host answered for this code".into())
+    }))
+}
+
+/// Gather Msg1 candidates, freshest first, deduplicated by serve nonce.
+async fn collect_msg1(sig: &mut Box<dyn Signaling>, wait: Duration) -> Result<Vec<Msg1>> {
+    let deadline = Instant::now() + wait;
+    let mut first_seen: Option<Instant> = None;
+    let mut out: Vec<Candidate> = Vec::new();
+    let mut seen_nonces: HashSet<String> = HashSet::new();
+
+    loop {
+        let reached_grace = first_seen
+            .map(|t| Instant::now() >= t + MSG1_COLLECT_GRACE)
+            .unwrap_or(false);
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            if out.is_empty() {
+                return Err(AppError::Signaling(
+                    "no host is advertising this code — is `pake-ssh serve` running?".into(),
+                ));
+            }
+            break;
+        }
+        if reached_grace {
+            break;
+        }
+        // Short poll so the grace period is honored promptly.
+        let poll = remaining.min(MSG1_COLLECT_GRACE);
+        match tokio::time::timeout(poll, sig.recv()).await {
+            Ok(Some(ReceivedMsg { content, created_at })) => match decode_msg(&content) {
+                Ok(Inbound::M1(m1)) => {
+                    if first_seen.is_none() {
+                        first_seen = Some(Instant::now());
+                    }
+                    if seen_nonces.insert(m1.serve_nonce.clone()) {
+                        out.push(Candidate {
+                            msg: m1,
+                            candidate_created_at: created_at,
+                        });
+                    }
+                }
+                Ok(_) => {}
+                Err(_) => {}
+            },
+            Ok(None) => {
+                if out.is_empty() {
+                    return Err(AppError::Signaling("lost all signaling relays".into()));
+                }
+                break;
+            }
+            Err(_) => continue,
+        }
+    }
+    // Freshness order: relays deliver roughly in publish order, but trust the
+    // event timestamps and try the most recent Msg1 first.
+    out.sort_by_key(|c| std::cmp::Reverse(c.candidate_created_at));
+    Ok(out.into_iter().map(|c| c.msg).collect())
+}
+
+/// A Msg1 candidate with its relay timestamp.
+struct Candidate {
+    msg: Msg1,
+    candidate_created_at: u64,
+}
+
+/// Perform the SPAKE2 + Msg2/Msg3 exchange for one Msg1 candidate and dial
+/// the resulting iroh endpoint.
+async fn dial(
+    code: &PakeCode,
+    ep: &iroh::Endpoint,
+    my_addr: iroh::EndpointAddr,
+    sig: &mut Box<dyn Signaling>,
+    m1: &Msg1,
+) -> Result<(iroh::endpoint::Connection, crypto::SessionKeys, PeerPayload)> {
+    // Lock onto this single serve_nonce (spec §5.3 step 2).
+    let serve_nonce = m1.nonce_bytes()?;
+    let x_star = m1.x_star_bytes()?;
+
+    // connect plays SPAKE2 side A; its outbound message is Y*.
+    let (spake_a, y_star) = Spake2::<Ed25519Group>::start_a(
+        &Password::new(code.password()),
+        &Identity::new(ID_A),
+        &Identity::new(ID_B),
+    );
+    let connect_nonce: Nonce128 = rand::random();
+
+    // Shared secret and session keys.
+    let shared = spake_a.finish(&x_star)?;
+    let keys = derive_session_keys(&shared, &serve_nonce, &connect_nonce, &x_star, &y_star);
+    let mac_connect_v = mac_connect(&keys, &serve_nonce, &x_star, &connect_nonce, &y_star);
+
+    let my_payload = PeerPayload {
+        endpoint_addr: my_addr,
+        username: current_username(),
+        os: current_os(),
+        backend: String::new(),
+        host_key_fp: None,
+    };
+    let msg2 = Msg2 {
+        v: PROTOCOL_VERSION,
+        role: "connect".into(),
+        connect_nonce: hex::encode(connect_nonce),
+        y_star: hex::encode(&y_star),
+        mac_connect: hex::encode(mac_connect_v),
+        enc_addr_connect: hex::encode(aead_seal(
+            &keys.k_sig_aead,
+            &serde_json::to_vec(&my_payload)?,
+        )),
+    };
+    sig.publish(&serde_json::to_string(&msg2)?).await?;
+
+    // Wait for Msg3 from the serve peer (ignore unrelated traffic).
+    let deadline = Instant::now() + MSG3_WAIT;
+    let msg3 = loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(AppError::Signaling(
+                "the host did not answer our handshake in time — it may be a stale code; \
+                 trying the next freshest candidate"
+                    .into(),
+            ));
+        }
+        match tokio::time::timeout(remaining, sig.recv()).await {
+            Ok(Some(ReceivedMsg { content, .. })) => match decode_msg(&content) {
+                Ok(Inbound::M3(m3)) => break m3,
+                Ok(_) => continue,
+                Err(_) => continue,
+            },
+            Ok(None) => {
+                return Err(AppError::Signaling(
+                    "lost all signaling relays mid-handshake".into(),
+                ))
+            }
+            Err(_) => {
+                return Err(AppError::Signaling(
+                    "the host did not answer our handshake in time — it may be a stale code; \
+                     trying the next freshest candidate"
+                        .into(),
+                ))
+            }
+        }
+    };
+
+    // Verify serve's key confirmation — single attempt, constant time.
+    let expected = mac_serve(&keys, &mac_connect_v);
+    if !ct_eq(&expected, &msg3.mac_serve_bytes()?) {
+        return Err(AppError::Auth(
+            "key confirmation from the host failed — wrong code or a relay attacker \
+             (single-attempt bailout)"
+                .into(),
+        ));
+    }
+    let peer: PeerPayload = serde_json::from_slice(&aead_open(
+        &keys.k_sig_aead,
+        &msg3.enc_payload_serve_bytes()?,
+    )?)
+    .map_err(|e| AppError::Auth(format!("host payload undecodable: {e}")))?;
+
+    eprintln!(
+        "pake-ssh: peer is {}@{} (backend: {})",
+        peer.username, peer.os, peer.backend
+    );
+
+    // Dial the iroh endpoint over QUIC (hole punch + relay fallback).
+    let conn = ep
+        .connect(peer.endpoint_addr.clone(), crate::protocol::ALPN)
+        .await
+        .map_err(|e| AppError::Traversal(format!("connecting to host: {e}")))?;
+
+    Ok((conn, keys, peer))
+}
+
+/// After Msg3: open the QUIC stream, send the bind token, stand up the local
+/// ingress (loopback TCP port or Unix-socket ProxyCommand IPC — never a
+/// network-reachable listener) and hand `ssh` the session.
+async fn client_session(
+    opts: &ConnectOpts,
+    _ep: &iroh::Endpoint,
+    conn: iroh::endpoint::Connection,
+    keys: crypto::SessionKeys,
+    peer: PeerPayload,
+) -> Result<()> {
+    let (mut quic_send, quic_recv) = conn
+        .open_bi()
+        .await
+        .map_err(|e| AppError::Traversal(format!("open_bi: {e}")))?;
+    // First 32 bytes must be the PAKE stream-binding token (spec §6.1).
+    quic_send
+        .write_all(&stream_bind_token(&keys.k_quic_psk))
+        .await
+        .map_err(|e| AppError::Traversal(format!("sending bind token: {e}")))?;
+
+    let user = opts.user.clone().unwrap_or_else(|| peer.username.clone());
+
+    // Build the local ingress plus the ssh arguments that point ssh at it.
+    let (ingress, mut ssh_extra, ssh_dest): (Ingress, Vec<String>, String) =
+        if opts.local_port != 0 {
+            let listener = tokio::net::TcpListener::bind(("127.0.0.1", opts.local_port))
+                .await
+                .map_err(|e| AppError::Runtime(format!("binding local port: {e}")))?;
+            let port = listener
+                .local_addr()
+                .map_err(|e| AppError::Runtime(e.to_string()))?
+                .port();
+            (
+                Ingress::Tcp(listener),
+                vec!["-p".into(), port.to_string()],
+                format!("{user}@127.0.0.1"),
+            )
+        } else {
+            #[cfg(unix)]
+            {
+                let path = std::env::temp_dir().join(format!(
+                    "pake-ssh-{}.sock",
+                    hex::encode::<[u8; 8]>(rand::random())
+                ));
+                let listener = tokio::net::UnixListener::bind(&path)
+                    .map_err(|e| AppError::Runtime(format!("binding IPC socket: {e}")))?;
+                let proxy = format!(
+                    "{} proxy --unix {}",
+                    std::env::current_exe()
+                        .map(|p| p.to_string_lossy().into_owned())
+                        .unwrap_or_else(|_| "pake-ssh".into()),
+                    shell_quote(&path.to_string_lossy())
+                );
+                (
+                    Ingress::Unix { listener, path },
+                    vec!["-o".into(), format!("ProxyCommand={proxy}")],
+                    format!("{user}@pake-ssh-session"),
+                )
+            }
+            #[cfg(not(unix))]
+            {
+                return Err(AppError::Runtime(
+                    "ProxyCommand IPC mode requires Unix sockets; pass --local-port on this platform"
+                        .into(),
+                ));
+            }
+        };
+
+    // Spawn ssh attached to the ingress.
+    let mut cmd = tokio::process::Command::new(&opts.ssh_bin);
+    cmd.arg("-o").arg(format!(
+        "StrictHostKeyChecking={}",
+        match opts.strict_host_key {
+            StrictHostKey::No => "no",
+            StrictHostKey::AcceptNew => "accept-new",
+            StrictHostKey::Yes => "yes",
+        }
+    ));
+    if opts.strict_host_key == StrictHostKey::No {
+        cmd.arg("-o").arg("UserKnownHostsFile=/dev/null");
+    }
+    for a in ssh_extra.drain(..) {
+        cmd.arg(a);
+    }
+    cmd.arg(&ssh_dest);
+    for a in &opts.ssh_args {
+        cmd.arg(a);
+    }
+
+    eprintln!(
+        "pake-ssh: spawning {} ({})",
+        opts.ssh_bin,
+        match &ingress {
+            Ingress::Tcp(l) => format!(
+                "loopback 127.0.0.1:{}",
+                l.local_addr().map(|a| a.port()).unwrap_or(0)
+            ),
+            Ingress::Unix { path, .. } => format!("IPC {}", path.display()),
+        },
+    );
+    if std::env::var("PAKE_SSH_DEBUG").is_ok() {
+        eprintln!("[debug] ssh cmdline: {:?}", cmd);
+    }
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| AppError::Runtime(format!("spawning `{}`: {e}", opts.ssh_bin)))?;
+
+    // Accept exactly one local connection (ssh via the ingress) and bridge
+    // it to the authenticated QUIC stream.
+    let local: BoxedIo = tokio::time::timeout(INGRESS_ACCEPT_TIMEOUT, async {
+        match &ingress {
+            Ingress::Tcp(listener) => listener
+                .accept()
+                .await
+                .map(|(s, _)| Box::new(s) as BoxedIo)
+                .map_err(|e| AppError::Runtime(format!("local accept: {e}"))),
+            Ingress::Unix { listener, path } => {
+                let res = listener
+                    .accept()
+                    .await
+                    .map(|(s, _)| Box::new(s) as BoxedIo)
+                    .map_err(|e| AppError::Runtime(format!("local accept: {e}")));
+                let _ = std::fs::remove_file(path);
+                res
+            }
+        }
+    })
+    .await
+    .map_err(|_| AppError::Runtime("ssh did not attach to the ingress in time".into()))??;
+
+    let bridge = tokio::spawn(bridge_bidir(quic_recv, quic_send, local, "client"));
+
+    // The session lives and dies with the ssh child process.
+    let status = child
+        .wait()
+        .await
+        .map_err(|e| AppError::Runtime(format!("waiting for ssh: {e}")))?;
+    if std::env::var("PAKE_SSH_DEBUG").is_ok() {
+        eprintln!("[debug] ssh child exited: {status:?}");
+    }
+    bridge.abort();
+    let _ = conn.closed().await;
+    if std::env::var("PAKE_SSH_DEBUG").is_ok() {
+        eprintln!("[debug] quic connection closed");
+    }
+
+    match status.code() {
+        Some(0) => Ok(()),
+        Some(n) => Err(AppError::Runtime(format!("ssh exited with status {n}"))),
+        None => Err(AppError::Runtime("ssh was terminated by a signal".into())),
+    }
+}
+
+/// Best-effort POSIX shell quoting for the ProxyCommand argument.
+fn shell_quote(s: &str) -> String {
+    if s.chars().all(|c| c.is_ascii_alphanumeric() || "-_./:=,@%+".contains(c)) {
+        s.to_string()
+    } else {
+        format!("'{}'", s.replace('\'', "'\\''"))
+    }
+}
+
+enum Ingress {
+    Tcp(tokio::net::TcpListener),
+    #[cfg(unix)]
+    Unix {
+        listener: tokio::net::UnixListener,
+        path: std::path::PathBuf,
+    },
+}
+
+// ---------------------------------------------------------------------------
+// shared bridging
+// ---------------------------------------------------------------------------
+
+/// Bidirectional byte pipe between a QUIC stream pair and a local I/O
+/// object. Ends when either side reaches EOF (SSH-style half-close on the
+/// local→QUIC direction via `finish()`).
+async fn bridge_bidir(
+    mut quic_recv: RecvStream,
+    quic_send: SendStream,
+    io: BoxedIo,
+    debug_label: &'static str,
+) -> Result<()> {
+    let debug = std::env::var("PAKE_SSH_DEBUG").is_ok();
+    let (io_r, mut io_w) = tokio::io::split(io);
+    let upstream = tokio::spawn(async move {
+        let mut quic_send = quic_send;
+        let mut io_r = io_r;
+        let res = tokio::io::copy(&mut io_r, &mut quic_send).await;
+        if std::env::var("PAKE_SSH_DEBUG").is_ok() {
+            eprintln!("[bridge:{debug_label}] local→quic done: {res:?}");
+        }
+        // Half-close so the peer sees EOF when the local side is done.
+        let f = quic_send.finish();
+        if std::env::var("PAKE_SSH_DEBUG").is_ok() {
+            eprintln!("[bridge:{debug_label}] finish(): {f:?}");
+        }
+        res
+    });
+    let downstream = tokio::io::copy(&mut quic_recv, &mut io_w).await;
+    if debug {
+        eprintln!("[bridge:{debug_label}] quic→local done: {downstream:?}");
+    }
+    // Signal EOF toward the local peer as soon as the QUIC side ends —
+    // a well-behaved sshd/echo peer finishes up and closes, which then
+    // completes the local→QUIC copy below. Awaiting the upstream copy
+    // first would deadlock against any half-close-aware peer.
+    let _ = io_w.shutdown().await;
+    let _ = upstream.await;
+    if debug {
+        eprintln!("[bridge:{debug_label}] both directions complete");
+    }
+    match downstream {
+        Ok(_) => Ok(()),
+        Err(e) => Err(AppError::Runtime(format!("session I/O error: {e}"))),
+    }
+}
+
+/// A boxed, streaming local I/O object (TCP or Unix socket).
+///
+/// A dedicated supertrait is needed because `dyn AsyncRead + AsyncWrite`
+/// is not a valid trait object.
+#[allow(dead_code)]
+pub trait AsyncIo: AsyncRead + AsyncWrite + Unpin + Send {}
+impl<T: AsyncRead + AsyncWrite + Unpin + Send> AsyncIo for T {}
+pub type BoxedIo = Box<dyn AsyncIo>;
+
+/// Best-effort local username for session metadata.
+fn current_username() -> String {
+    whoami::username().unwrap_or_else(|_| "user".into())
+}
+
+/// Best-effort local OS description for session metadata.
+fn current_os() -> String {
+    whoami::distro()
+        .ok()
+        .filter(|s| !s.is_empty())
+        .or_else(|| std::env::var("OS").ok())
+        .unwrap_or_else(|| format!("{:?}", whoami::platform()))
+}
+
+// ---------------------------------------------------------------------------
+// event output
+// ---------------------------------------------------------------------------
+
+const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// Print a session event: JSON on stdout (machine-readable, one per line) or
+/// a human-readable line on stderr.
+fn emit(json: bool, event: &str, payload: serde_json::Value, human: &str) {
+    if json {
+        let mut obj = match payload {
+            serde_json::Value::Object(m) => m,
+            _ => serde_json::Map::new(),
+        };
+        obj.insert("event".into(), serde_json::Value::String(event.into()));
+        println!("{}", serde_json::Value::Object(obj));
+    } else {
+        eprintln!("{human}");
+    }
+}
