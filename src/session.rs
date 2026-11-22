@@ -56,6 +56,11 @@ pub struct ServeOpts {
     /// Test/embedding hook: serve an externally chosen code instead of
     /// generating one (production always passes `None`).
     pub fixed_code: Option<PakeCode>,
+    /// Embedded-consumer (GUI) event sink; the CLI passes `None` and gets
+    /// the `--json` / human emitters instead.
+    pub event_tx: Option<tokio::sync::mpsc::UnboundedSender<SessionEvent>>,
+    /// GUI consent queries; the CLI uses the terminal prompt instead.
+    pub consent_tx: Option<tokio::sync::mpsc::UnboundedSender<ConsentQuery>>,
 }
 
 pub async fn serve(opts: &ServeOpts, factory: &dyn SignalingFactory) -> Result<()> {
@@ -68,12 +73,7 @@ pub async fn serve(opts: &ServeOpts, factory: &dyn SignalingFactory) -> Result<(
             return Ok(());
         }
         // --keep-alive: rotate to a fresh slot + code for the next session
-        emit(
-            opts.json,
-            "rotating",
-            serde_json::json!({"event": "rotating", "note": "generating a fresh slot and code"}),
-            "generating a fresh slot and code for the next session...",
-        );
+        emit_event(opts, SessionEvent::Rotating);
     }
 }
 
@@ -129,24 +129,17 @@ async fn serve_once(
         Backend::System(_) => "system",
         Backend::Builtin => "builtin",
     };
-    emit(
-        opts.json,
-        "ready",
-        serde_json::json!({
-            "event": "ready",
-            "code": code.to_string(),
-            "user": username,
-            "backend": backend_kind,
-            "target": match backend { Backend::System(t) => t.to_string(), Backend::Builtin => String::new() },
-            "expires_in": opts.ttl.as_secs(),
-        }),
-        &format!(
-            "pake-ssh {VERSION} — share this one-time code:\n\n    {}\n\n    user: {username}   \
-             backend: {backend_name}\n    expires in {}s\nwaiting for incoming connection...",
-            code,
-            opts.ttl.as_secs(),
-        ),
-    );
+    let ready_event = SessionEvent::Ready {
+        code: code.to_string(),
+        user: username.clone(),
+        backend: backend_name.clone(),
+        target: match backend {
+            Backend::System(t) => t.to_string(),
+            Backend::Builtin => String::new(),
+        },
+        expires_in: opts.ttl.as_secs(),
+    };
+    emit_event(opts, ready_event);
 
     // 4. wait for a single Msg2 candidate (spec: hard single-attempt).
     let msg2 = loop {
@@ -194,21 +187,33 @@ async fn serve_once(
     )?)
     .map_err(|e| AppError::Auth(format!("peer payload undecodable: {e}")))?;
 
-    emit(
-        opts.json,
-        "connecting",
-        serde_json::json!({
-            "event": "connecting",
-            "peer_user": peer.username,
-            "peer_os": peer.os,
-            "peer_backend": peer.backend,
-        }),
-        &format!("authenticated helper: {} ({})", peer.username, peer.os),
+    emit_event(
+        opts,
+        SessionEvent::Connecting {
+            peer_user: peer.username.clone(),
+            peer_os: peer.os.clone(),
+            peer_backend: peer.backend.clone(),
+        },
     );
 
-    // 6. optional explicit consent before attaching the shell.
-    if opts.require_consent && !consent_prompt(&peer).await? {
-        return Err(AppError::Auth("user rejected the incoming session".into()));
+    // 6. optional explicit consent before attaching the shell (terminal
+    // prompt for the CLI, GUI modal via the consent channel).
+    if opts.require_consent {
+        let allowed = match &opts.consent_tx {
+            Some(tx) => {
+                let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+                let _ = tx.send(ConsentQuery {
+                    peer_user: peer.username.clone(),
+                    peer_os: peer.os.clone(),
+                    reply: reply_tx,
+                });
+                reply_rx.await.unwrap_or(false)
+            }
+            None => consent_prompt(&peer).await?,
+        };
+        if !allowed {
+            return Err(AppError::Auth("user rejected the incoming session".into()));
+        }
     }
 
     // 7. Msg3: our confirmation MAC + encrypted endpoint & metadata.
@@ -285,15 +290,12 @@ async fn serve_once(
     }
 
     let session_start = Instant::now();
-    emit(
-        opts.json,
-        "connected",
-        serde_json::json!({
-            "event": "connected",
-            "peer_user": peer.username,
-            "transport": if opts.no_relay { "direct" } else { "p2p-or-relay" },
-        }),
-        &format!("session connected — {backend_name}"),
+    emit_event(
+        opts,
+        SessionEvent::Connected {
+            peer_user: peer.username.clone(),
+            direct: opts.no_relay,
+        },
     );
 
     // 9. bridge the authenticated QUIC stream to the SSH backend.
@@ -313,24 +315,153 @@ async fn serve_once(
         }
     };
 
-    emit(
-        opts.json,
-        "disconnected",
-        serde_json::json!({
-            "event": "disconnected",
-            "duration_secs": session_start.elapsed().as_secs(),
-        }),
-        &format!(
-            "session ended after {}s",
-            session_start.elapsed().as_secs()
-        ),
+    emit_event(
+        opts,
+        SessionEvent::Disconnected {
+            duration_secs: session_start.elapsed().as_secs(),
+        },
     );
     // Gracefully retire the endpoint (also stops iroh's background tasks).
     ep.close().await;
     res
 }
 
-/// Terminal consent prompt (spec §2.3): `--require-consent` / GUI default.
+// ---------------------------------------------------------------------------
+// session events (GUI/JSON/terminal consumers)
+// ---------------------------------------------------------------------------
+
+/// High-level session lifecycle events, consumed by the CLI emitters and the
+/// QuickSupport GUI (spec §2.2/§2.3).
+#[derive(Debug, Clone)]
+pub enum SessionEvent {
+    /// The one-time code is live: share it with your helper.
+    Ready {
+        code: String,
+        user: String,
+        backend: String,
+        target: String,
+        expires_in: u64,
+    },
+    /// A helper completed the PAKE handshake (pre-consent).
+    Connecting {
+        peer_user: String,
+        peer_os: String,
+        peer_backend: String,
+    },
+    /// The authenticated P2P SSH session is up.
+    Connected {
+        peer_user: String,
+        direct: bool,
+    },
+    /// The session ended.
+    Disconnected {
+        duration_secs: u64,
+    },
+    /// `--keep-alive`: rotating to a fresh slot and code.
+    Rotating,
+}
+
+impl SessionEvent {
+    pub fn kind(&self) -> &'static str {
+        match self {
+            SessionEvent::Ready { .. } => "ready",
+            SessionEvent::Connecting { .. } => "connecting",
+            SessionEvent::Connected { .. } => "connected",
+            SessionEvent::Disconnected { .. } => "disconnected",
+            SessionEvent::Rotating => "rotating",
+        }
+    }
+
+    /// The `--json` machine-readable form (spec §4.2).
+    pub fn to_json(&self) -> serde_json::Value {
+        let mut obj = serde_json::Map::new();
+        obj.insert(
+            "event".into(),
+            serde_json::Value::String(self.kind().into()),
+        );
+        match self {
+            SessionEvent::Ready {
+                code,
+                user,
+                backend,
+                target,
+                expires_in,
+            } => {
+                obj.insert("code".into(), code.clone().into());
+                obj.insert("user".into(), user.clone().into());
+                obj.insert("backend".into(), backend.clone().into());
+                obj.insert("target".into(), target.clone().into());
+                obj.insert("expires_in".into(), (*expires_in).into());
+            }
+            SessionEvent::Connecting {
+                peer_user,
+                peer_os,
+                peer_backend,
+            } => {
+                obj.insert("peer_user".into(), peer_user.clone().into());
+                obj.insert("peer_os".into(), peer_os.clone().into());
+                obj.insert("peer_backend".into(), peer_backend.clone().into());
+            }
+            SessionEvent::Connected { peer_user, direct } => {
+                obj.insert("peer_user".into(), peer_user.clone().into());
+                obj.insert(
+                    "transport".into(),
+                    if *direct { "direct" } else { "p2p-or-relay" }.into(),
+                );
+            }
+            SessionEvent::Disconnected { duration_secs } => {
+                obj.insert("duration_secs".into(), (*duration_secs).into());
+            }
+            SessionEvent::Rotating => {
+                obj.insert(
+                    "note".into(),
+                    "generating a fresh slot and code".into(),
+                );
+            }
+        }
+        obj.into()
+    }
+
+    /// The human-readable terminal line.
+    pub fn to_human(&self) -> String {
+        match self {
+            SessionEvent::Ready {
+                code,
+                user,
+                backend,
+                expires_in,
+                ..
+            } => format!(
+                "pake-ssh {VERSION} — share this one-time code:\n\n    {code}\n\n    \
+                 user: {user}   backend: {backend}\n    expires in {expires_in}s\n\
+                 waiting for incoming connection..."
+            ),
+            SessionEvent::Connecting { peer_user, peer_os, .. } => {
+                format!("authenticated helper: {peer_user} ({peer_os})")
+            }
+            SessionEvent::Connected { peer_user, .. } => {
+                format!("session connected with {peer_user}")
+            }
+            SessionEvent::Disconnected { duration_secs } => {
+                format!("session ended after {duration_secs}s")
+            }
+            SessionEvent::Rotating => {
+                "generating a fresh slot and code for the next session...".into()
+            }
+        }
+    }
+}
+
+/// A GUI consent query: the modal shows the peer, and the Allow/Reject
+/// choice travels back on `reply` (spec §2.3).
+#[derive(Debug)]
+pub struct ConsentQuery {
+    pub peer_user: String,
+    pub peer_os: String,
+    pub reply: tokio::sync::oneshot::Sender<bool>,
+}
+
+/// Terminal consent prompt (spec §2.3): `--require-consent`.
 async fn consent_prompt(peer: &PeerPayload) -> Result<bool> {
     use tokio::io::AsyncBufReadExt;
     eprintln!();
@@ -887,17 +1018,18 @@ fn current_os() -> String {
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
-/// Print a session event: JSON on stdout (machine-readable, one per line) or
-/// a human-readable line on stderr.
-fn emit(json: bool, event: &str, payload: serde_json::Value, human: &str) {
-    if json {
-        let mut obj = match payload {
-            serde_json::Value::Object(m) => m,
-            _ => serde_json::Map::new(),
-        };
-        obj.insert("event".into(), serde_json::Value::String(event.into()));
-        println!("{}", serde_json::Value::Object(obj));
+/// Route a session event to its consumers:
+/// * the embedded sink (GUI) if `ServeOpts::event_tx` is set,
+/// * else `--json` on stdout (machine-readable, one per line),
+/// * else a human-readable line on stderr.
+fn emit_event(opts: &ServeOpts, event: SessionEvent) {
+    if let Some(tx) = &opts.event_tx {
+        let _ = tx.send(event);
+        return;
+    }
+    if opts.json {
+        println!("{}", event.to_json());
     } else {
-        eprintln!("{human}");
+        eprintln!("{}", event.to_human());
     }
 }

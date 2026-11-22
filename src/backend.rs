@@ -81,17 +81,24 @@ mod tests {
 
     #[test]
     fn forced_system_on_dead_port_is_backend_error() {
-        // Find a port that is genuinely closed right now (race-free even
-        // when other tests bind ephemeral ports concurrently).
-        let addr = loop {
+        // Find a port that is genuinely closed right now. Retry a few times
+        // so an ephemeral listener grabbed by a concurrent test between our
+        // probe and resolve()'s probe can't make this flaky.
+        for _ in 0..8 {
             let port: u16 = rand::random_range(30000..=60000);
             let addr: std::net::SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
             if std::net::TcpStream::connect_timeout(&addr, PROBE_TIMEOUT).is_err() {
-                break addr;
+                match resolve(BackendMode::System, &addr.to_string()) {
+                    Err(e) => {
+                        assert_eq!(e.exit_code(), 6);
+                        return;
+                    }
+                    // Port got recycled by a concurrent test; try another.
+                    Ok(_) => continue,
+                }
             }
-        };
-        let err = resolve(BackendMode::System, &addr.to_string()).unwrap_err();
-        assert_eq!(err.exit_code(), 6);
+        }
+        panic!("could not find a reliably closed port for the test");
     }
 
     #[test]

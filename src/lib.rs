@@ -11,6 +11,8 @@ pub mod cli;
 pub mod code;
 pub mod crypto;
 pub mod error;
+#[cfg(feature = "gui")]
+pub mod gui;
 pub mod protocol;
 pub mod proxy;
 pub mod session;

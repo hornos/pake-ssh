@@ -28,9 +28,31 @@ async fn run(cli: Cli) -> i32 {
 }
 
 async fn dispatch(cli: Cli) -> Result<()> {
+    // GUI launch (spec §2.1): no subcommand, or explicit --gui/--code.
+    if cli.cmd.is_none() {
+        #[cfg(feature = "gui")]
+        {
+            return pake_ssh::gui::launch(
+                cli.code.clone(),
+                match cli.tab {
+                    Some(pake_ssh::cli::GuiTab::Share) => pake_ssh::gui::GuiTab::Share,
+                    Some(pake_ssh::cli::GuiTab::Connect) => pake_ssh::gui::GuiTab::Connect,
+                    None => match cli.code {
+                        // `pake-ssh --code X` pre-fills the Connect tab.
+                        Some(_) => pake_ssh::gui::GuiTab::Connect,
+                        None => pake_ssh::gui::GuiTab::Share,
+                    },
+                },
+            );
+        }
+        #[cfg(not(feature = "gui"))]
+        {
+            return gui_stub();
+        }
+    }
     match cli.cmd {
-        // No subcommand: double-click QuickSupport GUI launch (spec §2.1).
-        None => gui_stub(),
+        // covered above; keep the compiler happy
+        None => unreachable!("cli.cmd checked above"),
         Some(Cmd::Serve(args)) => serve_cmd(args).await,
         Some(Cmd::Connect(args)) => connect_cmd(args).await,
         Some(Cmd::Proxy(args)) => pake_ssh::proxy::run(&args.unix),
@@ -38,6 +60,7 @@ async fn dispatch(cli: Cli) -> Result<()> {
 }
 
 /// GUI is milestone M3; until then the default launch explains the CLI path.
+#[cfg(not(feature = "gui"))]
 fn gui_stub() -> Result<()> {
     eprintln!("pake-ssh: the QuickSupport GUI (milestone M3) is not built yet.");
     eprintln!();
@@ -101,6 +124,8 @@ async fn serve_cmd(args: pake_ssh::cli::ServeArgs) -> Result<()> {
         // CLI serve is unattended by default; the GUI will default to on.
         require_consent: args.require_consent,
         fixed_code: None,
+        event_tx: None,
+        consent_tx: None,
     };
     pake_ssh::session::serve(&opts, factory.as_ref()).await
 }

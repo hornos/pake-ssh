@@ -46,6 +46,14 @@ secp256k1 = { version = "0.33", features = ["rand", "global-context"] }
 # Misc
 whoami = "2"
 
+# QuickSupport GUI (M3) — optional so headless/CLI builds stay lean.
+eframe = { version = "0.37", optional = true, default-features = true }
+arboard = { version = "3", optional = true }
+
+[features]
+default = []
+gui = ["dep:eframe", "dep:arboard"]
+
 [profile.release]
 lto = "thin"
 strip = true

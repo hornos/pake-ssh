@@ -102,6 +102,8 @@ exit 0
         json: false,
         require_consent: false,
         fixed_code: Some(code.clone()),
+        event_tx: None,
+        consent_tx: None,
     };
 
     let connect_opts = ConnectOpts {
@@ -165,6 +167,8 @@ async fn wrong_code_is_auth_failure_exit_4() {
         json: false,
         require_consent: false,
         fixed_code: Some(code.clone()),
+        event_tx: None,
+        consent_tx: None,
     };
 
     // The helper types a wrong word (delta instead of charlie).
@@ -232,6 +236,8 @@ async fn builtin_backend_real_ssh_exec() {
         json: false,
         require_consent: false,
         fixed_code: Some(code.clone()),
+        event_tx: None,
+        consent_tx: None,
     };
     let connect_opts = ConnectOpts {
         code: code.to_string(),
@@ -287,6 +293,8 @@ async fn builtin_backend_real_ssh_pty_exec() {
         json: false,
         require_consent: false,
         fixed_code: Some(code.clone()),
+        event_tx: None,
+        consent_tx: None,
     };
     let connect_opts = ConnectOpts {
         code: code.to_string(),
