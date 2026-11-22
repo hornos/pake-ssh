@@ -18,7 +18,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::net::TcpStream as TokioTcpStream;
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
-use tokio::sync::{oneshot, watch};
+use tokio::sync::watch;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 use tokio_tungstenite::{connect_async_tls_with_config, Connector};
@@ -73,7 +73,9 @@ fn random_seckey() -> SecretKey {
 impl NostrEvent {
     /// Build a signed event with a throwaway key.
     fn create(keypair: &Keypair, tags: Vec<Vec<String>>, content: &str, created_at: u64) -> Self {
-        let pubkey = hex::encode(keypair.public_key().serialize());
+        // Nostr pubkeys are 32-byte x-only (BIP340) keys.
+        let (xonly, _parity) = XOnlyPublicKey::from_keypair(keypair);
+        let pubkey = hex::encode(xonly.to_byte_array());
         let id = event_id(&pubkey, created_at, KIND, &tags, content);
         let sig = schnorr::sign(&id, keypair);
         NostrEvent {
@@ -148,7 +150,8 @@ struct Inner {
     relay_cmds: Mutex<Vec<UnboundedSender<RelayCmd>>>,
     /// Live relay counter (watch) for `wait_ready`.
     live_tx: watch::Sender<usize>,
-    current_ack: Mutex<Option<oneshot::Sender<bool>>>,
+    /// Relay "EVENT accepted" acks, shared by all relay tasks per publish.
+    current_ack: Mutex<Option<std::sync::Arc<UnboundedSender<bool>>>>,
     /// Signature-verified, deduplicated inbound message contents.
     incoming_tx: UnboundedSender<super::ReceivedMsg>,
     seen: Mutex<HashSet<String>>,
@@ -233,8 +236,8 @@ impl Signaling for NostrSignaling {
         );
         Box::pin(async move {
             // arm the ack slot, then fan out
-            let (ack_tx, ack_rx) = oneshot::channel::<bool>();
-            *self.inner.current_ack.lock().unwrap() = Some(ack_tx);
+            let (ack_tx, mut ack_rx) = unbounded_channel::<bool>();
+            *self.inner.current_ack.lock().unwrap() = Some(std::sync::Arc::new(ack_tx));
             let cmds: Vec<_> = self
                 .inner
                 .relay_cmds
@@ -249,19 +252,40 @@ impl Signaling for NostrSignaling {
                     "no signaling relay is connected".into(),
                 ));
             }
+            let relay_count = cmds.len();
             for c in cmds {
                 let _ = c.send(RelayCmd::Publish(event.clone()));
             }
-            match tokio::time::timeout(PUBLISH_ACK_TIMEOUT, ack_rx).await {
-                Ok(Ok(true)) => Ok(()),
-                Ok(Ok(false)) => Err(AppError::Signaling("relay rejected our event".into())),
-                Ok(Err(_)) => Err(AppError::Signaling(
-                    "no relay confirmed our event (ack channel closed)".into(),
-                )),
-                Err(_) => Err(AppError::Signaling(format!(
-                    "no relay acknowledged the event within {}s",
-                    PUBLISH_ACK_TIMEOUT.as_secs()
-                ))),
+            // Succeed on the first relay that accepts; fail only when every
+            // reachable relay rejected us (or nothing answered in time).
+            let mut rejections = 0;
+            loop {
+                let ack = match tokio::time::timeout(PUBLISH_ACK_TIMEOUT, ack_rx.recv()).await {
+                    Ok(ack) => ack,
+                    Err(_) => {
+                        return Err(AppError::Signaling(format!(
+                            "no relay acknowledged the event within {}s",
+                            PUBLISH_ACK_TIMEOUT.as_secs()
+                        )))
+                    }
+                };
+                match ack {
+                    Some(true) => return Ok(()),
+                    Some(false) => {
+                        rejections += 1;
+                        if rejections >= relay_count {
+                            return Err(AppError::Signaling(
+                                "every signaling relay rejected our event".into(),
+                            ));
+                        }
+                    }
+                    None => {
+                        return Err(AppError::Signaling(format!(
+                            "no relay acknowledged the event within {}s",
+                            PUBLISH_ACK_TIMEOUT.as_secs()
+                        )))
+                    }
+                }
             }
         })
     }
@@ -440,12 +464,20 @@ fn handle_relay_text(
         Some("OK") => {
             let id = arr.get(1).and_then(|x| x.as_str()).unwrap_or_default();
             let ok = arr.get(2).and_then(|x| x.as_bool()).unwrap_or(false);
+            let reason = arr
+                .get(3)
+                .and_then(|x| x.as_str())
+                .unwrap_or_default()
+                .to_string();
             if pending_id.as_deref() == Some(id) {
-                if let Some(ack) = inner.current_ack.lock().unwrap().take() {
+                if std::env::var("PAKE_SSH_DEBUG").is_ok() {
+                    eprintln!("[relay {idx} {url}] publish ack ok={ok} reason={reason:?}");
+                }
+                if let Some(ack) = inner.current_ack.lock().unwrap().clone() {
                     let _ = ack.send(ok);
                 }
             } else if !ok {
-                log_debug(idx, url, &format!("relay rejected event {id}"));
+                log_debug(idx, url, &format!("relay rejected event {id}: {reason}"));
             }
         }
         Some("CLOSED") => {
