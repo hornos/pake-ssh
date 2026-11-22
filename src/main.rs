@@ -72,6 +72,9 @@ fn gui_stub() -> Result<()> {
 }
 
 /// Resolve the signaling relay URLs from `--relay` overrides or defaults.
+///
+/// * Nostr mode: multiple relays for redundancy.
+/// * Wormhole mode: a single mailbox server (both peers must agree).
 fn relay_urls(overrides: &[String]) -> Result<Vec<String>> {
     if overrides.is_empty() {
         Ok(pake_ssh::signaling::DEFAULT_RELAYS
@@ -95,11 +98,29 @@ fn signaling_factory(
     mode: SignalingMode,
     relays: &[String],
 ) -> Result<Box<dyn SignalingFactory>> {
+    let urls = relay_urls(relays)?;
     match mode {
-        SignalingMode::Nostr => Ok(Box::new(nostr::NostrFactory::new(relay_urls(relays)?))),
-        SignalingMode::Wormhole | SignalingMode::Hybrid => Err(AppError::Runtime(
-            "wormhole / hybrid signaling adapters land in milestone M1b — use --signaling nostr"
-                .into(),
+        SignalingMode::Nostr => Ok(Box::new(nostr::NostrFactory::new(urls))),
+        SignalingMode::Wormhole => Ok(Box::new(pake_ssh::signaling::wormhole::WormholeFactory::new(
+            wormhole_relay_url(relays)?,
+        ))),
+        SignalingMode::Hybrid => Ok(Box::new(pake_ssh::signaling::HybridFactory {
+            nostr_factory: Box::new(nostr::NostrFactory::new(relay_urls(relays)?)),
+            wormhole_factory: Box::new(pake_ssh::signaling::wormhole::WormholeFactory::new(
+                wormhole_relay_url(relays)?,
+            )),
+        })),
+    }
+}
+
+/// For wormhole mode, `--relay` overrides the mailbox server URL (a single
+/// URL: both peers must use the same mailbox server).
+fn wormhole_relay_url(overrides: &[String]) -> Result<String> {
+    match overrides.len() {
+        0 => Ok(pake_ssh::signaling::wormhole::DEFAULT_RELAY.to_string()),
+        1 => Ok(overrides[0].clone()),
+        _ => Err(AppError::Usage(
+            "wormhole signaling accepts a single --relay mailbox URL".into(),
         )),
     }
 }

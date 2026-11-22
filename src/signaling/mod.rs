@@ -17,7 +17,8 @@
 #[allow(dead_code)]
 pub mod mock;
 pub mod nostr;
-use crate::error::Result;
+pub mod wormhole;
+use crate::error::{AppError, Result};
 use sha2::{Digest, Sha256};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -98,8 +99,7 @@ pub trait SignalingFactory: Send + Sync {
 }
 
 /// Default public Nostr relays (spec §3.1).
-pub const DEFAULT_RELAYS: &[&str] = &[
-    "wss://relay.damus.io",
+pub const DEFAULT_RELAYS: &[&str] = &[    "wss://relay.damus.io",
     "wss://nos.lol",
     "wss://relay.snort.social",
 ];
@@ -127,5 +127,80 @@ mod tests {
     fn buckets_wrap_safely() {
         assert_eq!(buckets_around(0), vec![0, 1]);
         assert_eq!(buckets_around(5), vec![4, 5, 6]);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// hybrid: publish on both stacks, receive from whichever delivers first
+// ---------------------------------------------------------------------------
+
+/// Redundant dual-stack signaling (spec §3.1 "Hybrid"): every message is
+/// published on both adapters, and receives merge — whichever relay path
+/// delivers a peer message first wins. Message-level dedup happens in the
+/// session layer (serve nonce / MAC binding), so duplicates are harmless.
+pub struct HybridSignaling {
+    nostr: Box<dyn Signaling>,
+    wormhole: Box<dyn Signaling>,
+}
+
+impl Signaling for HybridSignaling {
+    fn publish(
+        &self,
+        content: &str,
+    ) -> futures_util::future::BoxFuture<'_, Result<()>> {
+        let a = self.nostr.publish(content);
+        let b = self.wormhole.publish(content);
+        Box::pin(async move {
+            let (ra, rb) = tokio::join!(a, b);
+            match (ra, rb) {
+                (Ok(()), _) | (_, Ok(())) => Ok(()),
+                (Err(ea), Err(eb)) => Err(AppError::Signaling(format!(
+                    "both signaling stacks failed: nostr said `{ea}`, wormhole said `{eb}`"
+                ))),
+            }
+        })
+    }
+
+    fn recv(&mut self) -> futures_util::future::BoxFuture<'_, Option<ReceivedMsg>> {
+        Box::pin(async move {
+            tokio::select! {
+                msg = self.nostr.recv() => msg,
+                msg = self.wormhole.recv() => msg,
+            }
+        })
+    }
+
+    fn wait_ready(&self, timeout: Duration) -> futures_util::future::BoxFuture<'_, Result<()>> {
+        let a = self.nostr.wait_ready(timeout);
+        let b = self.wormhole.wait_ready(timeout);
+        Box::pin(async move {
+            let (ra, rb) = tokio::join!(a, b);
+            match (ra, rb) {
+                (Ok(()), _) | (_, Ok(())) => Ok(()),
+                (Err(ea), Err(eb)) => Err(AppError::Signaling(format!(
+                    "neither signaling stack became ready: nostr `{ea}`, wormhole `{eb}`"
+                ))),
+            }
+        })
+    }
+
+    fn close(&self) {
+        self.nostr.close();
+        self.wormhole.close();
+    }
+}
+
+/// Builds hybrid handles from a nostr and a wormhole factory.
+pub struct HybridFactory {
+    pub nostr_factory: Box<dyn SignalingFactory>,
+    pub wormhole_factory: Box<dyn SignalingFactory>,
+}
+
+impl SignalingFactory for HybridFactory {
+    fn make(&self, slot: u16) -> Box<dyn Signaling> {
+        Box::new(HybridSignaling {
+            nostr: self.nostr_factory.make(slot),
+            wormhole: self.wormhole_factory.make(slot),
+        })
     }
 }
