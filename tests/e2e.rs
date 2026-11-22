@@ -112,6 +112,7 @@ exit 0
         local_port,
         strict_host_key: StrictHostKey::No,
         user: Some("testuser".into()),
+        ssh_opts: Vec::new(),
         ssh_args: Vec::new(),
     };
 
@@ -175,6 +176,7 @@ async fn wrong_code_is_auth_failure_exit_4() {
         local_port: 0,
         strict_host_key: StrictHostKey::No,
         user: None,
+        ssh_opts: Vec::new(),
         ssh_args: Vec::new(),
     };
 
@@ -201,4 +203,121 @@ async fn wrong_code_is_auth_failure_exit_4() {
         matches!(serve_err, AppError::Auth(ref msg) if msg.contains("key confirmation")),
         "serve error: {serve_err}"
     );
+}
+
+// ---------------------------------------------------------------------------
+// M2: built-in ephemeral russh SSH server (builtin backend)
+// ---------------------------------------------------------------------------
+
+/// A real OpenSSH client runs `bash -c 'printf ... > file'` on the builtin
+/// in-memory russh server, through the full mock-signaled tunnel. This
+/// exercises the entire SSH2 stack: transport kex against our ephemeral host
+/// key, "none" auth acceptance, exec request, piped process spawn, stdout
+/// pump, exit-status reporting and clean channel close.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn builtin_backend_real_ssh_exec() {
+    let marker = std::env::temp_dir().join("pake-ssh-builtin-exec.txt");
+    let _ = std::fs::remove_file(&marker);
+
+    let code = PakeCode::parse("7777-acorn-panda-falcon").unwrap();
+    let net = MockNetwork::new();
+    let serve_opts = ServeOpts {
+        backend: BackendMode::Builtin,
+        target: "127.0.0.1:22".parse().unwrap(),
+        words: 3,
+        ttl: Duration::from_secs(60),
+        no_relay: true,
+        iroh_relay: None,
+        keep_alive: false,
+        json: false,
+        require_consent: false,
+        fixed_code: Some(code.clone()),
+    };
+    let connect_opts = ConnectOpts {
+        code: code.to_string(),
+        no_relay: true,
+        iroh_relay: None,
+        // The real OpenSSH client, unmodified.
+        ssh_bin: "ssh".into(),
+        local_port: 0,
+        strict_host_key: StrictHostKey::No,
+        user: None,
+        ssh_opts: Vec::new(),
+        // NOTE: ssh flattens the remote command argv with spaces, so it
+        // must survive remote re-parsing without extra quoting.
+        ssh_args: vec!["printf".into(), format!("builtin-exec-ok > {}", marker.display())],
+    };
+
+    let serve_fut = serve(&serve_opts, &net.serve);
+    let connect_fut = connect(&connect_opts, &net.connect);
+    // Under `cargo test`, current_exe() is the test harness binary; point
+    // the ssh ProxyCommand at the real pake-ssh CLI instead.
+    std::env::set_var("PAKE_SSH_PROXY_BIN", env!("CARGO_BIN_EXE_pake-ssh"));
+
+    let (serve_res, connect_res) = tokio::time::timeout(Duration::from_secs(90), async {
+        tokio::join!(serve_fut, connect_fut)
+    })
+    .await
+    .expect("builtin exec session completed within 90s");
+
+    connect_res.expect("connect (real ssh) failed");
+    serve_res.expect("serve (builtin) failed");
+    let content = std::fs::read_to_string(&marker).expect("marker file exists");
+    assert_eq!(content, "builtin-exec-ok");
+    let _ = std::fs::remove_file(&marker);
+}
+
+/// Same, but with a forced PTY (`ssh -tt`): covers pty_request, PTY process
+/// spawn via portable-pty, and window-resize plumbing setup.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn builtin_backend_real_ssh_pty_exec() {
+    let marker = std::env::temp_dir().join("pake-ssh-builtin-pty.txt");
+    let _ = std::fs::remove_file(&marker);
+
+    let code = PakeCode::parse("7777-acorn-panda-falcon").unwrap();
+    let net = MockNetwork::new();
+    let serve_opts = ServeOpts {
+        backend: BackendMode::Builtin,
+        target: "127.0.0.1:22".parse().unwrap(),
+        words: 3,
+        ttl: Duration::from_secs(60),
+        no_relay: true,
+        iroh_relay: None,
+        keep_alive: false,
+        json: false,
+        require_consent: false,
+        fixed_code: Some(code.clone()),
+    };
+    let connect_opts = ConnectOpts {
+        code: code.to_string(),
+        no_relay: true,
+        iroh_relay: None,
+        ssh_bin: "ssh".into(),
+        local_port: 0,
+        strict_host_key: StrictHostKey::Yes,
+        user: None,
+        ssh_opts: vec!["-tt".into()],
+        ssh_args: vec!["printf".into(), format!("builtin-pty-ok > {}", marker.display())],
+    };
+
+    let serve_fut = serve(&serve_opts, &net.serve);
+    let connect_fut = connect(&connect_opts, &net.connect);
+    // Under `cargo test`, current_exe() is the test harness binary; point
+    // the ssh ProxyCommand at the real pake-ssh CLI instead.
+    std::env::set_var("PAKE_SSH_PROXY_BIN", env!("CARGO_BIN_EXE_pake-ssh"));
+
+    let (serve_res, connect_res) = tokio::time::timeout(Duration::from_secs(90), async {
+        tokio::join!(serve_fut, connect_fut)
+    })
+    .await
+    .expect("builtin pty session completed within 90s");
+
+    // --strict-host-key yes: the client pinned the PAKE-exchanged host key,
+    // so ssh's own host key verification must succeed against our temp
+    // known_hosts.
+    connect_res.expect("connect (real ssh, pty, pinned) failed");
+    serve_res.expect("serve (builtin pty) failed");
+    let content = std::fs::read_to_string(&marker).expect("marker file exists");
+    assert_eq!(content, "builtin-pty-ok");
+    let _ = std::fs::remove_file(&marker);
 }

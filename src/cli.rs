@@ -151,6 +151,16 @@ pub struct ConnectArgs {
     /// Extra arguments passed through to ssh after `--`.
     #[arg(last = true)]
     pub ssh_args: Vec<String>,
+
+    /// Extra ssh options inserted before the destination (repeatable,
+    /// e.g. --ssh-opt=-tt to force a PTY).
+    #[arg(
+        long = "ssh-opt",
+        value_name = "OPT",
+        allow_hyphen_values = true,
+        global = false
+    )]
+    pub ssh_opts: Vec<String>,
 }
 
 #[derive(Debug, Args)]

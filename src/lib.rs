@@ -6,6 +6,7 @@
 //! QuickSupport GUI) and M4 (release builds) follow.
 
 pub mod backend;
+pub mod builtin;
 pub mod cli;
 pub mod code;
 pub mod crypto;

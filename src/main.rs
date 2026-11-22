@@ -125,6 +125,7 @@ async fn connect_cmd(args: pake_ssh::cli::ConnectArgs) -> Result<()> {
         local_port: args.local_port,
         strict_host_key,
         user: args.user,
+        ssh_opts: args.ssh_opts,
         ssh_args: args.ssh_args,
     };
     pake_ssh::session::connect(&opts, factory.as_ref()).await

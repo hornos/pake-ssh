@@ -59,22 +59,11 @@ pub struct ServeOpts {
 }
 
 pub async fn serve(opts: &ServeOpts, factory: &dyn SignalingFactory) -> Result<()> {
-    let backend = backend::resolve(opts.backend, &opts.target.to_string())?;
-    if matches!(backend, Backend::Builtin) {
-        // M2 milestone: in-memory `russh` server. Until then be explicit.
-        return Err(AppError::Runtime(
-            "no local sshd is listening and the built-in ephemeral SSH server \
-             (russh, milestone M2) is not implemented in this build yet — \
-             install/enable OpenSSH server or point --target at one"
-                .into(),
-        ));
-    }
-    let Backend::System(target) = backend else {
-        unreachable!("builtin backend rejected before serve_once")
-    };
-
+    // Auto mode re-resolves per session so --keep-alive can pick up an
+    // sshd that started (or stopped) between sessions.
     loop {
-        serve_once(opts, factory, target).await?;
+        let backend = backend::resolve(opts.backend, &opts.target.to_string())?;
+        serve_once(opts, factory, &backend).await?;
         if !opts.keep_alive {
             return Ok(());
         }
@@ -91,9 +80,18 @@ pub async fn serve(opts: &ServeOpts, factory: &dyn SignalingFactory) -> Result<(
 async fn serve_once(
     opts: &ServeOpts,
     factory: &dyn SignalingFactory,
-    target: SocketAddr,
+    backend: &Backend,
 ) -> Result<()> {
     let deadline = Instant::now() + opts.ttl;
+
+    // Builtin backend: ephemeral in-memory host key, advertised (fingerprint
+    // + public line) inside the encrypted Msg3 envelope.
+    let builtin_host_key = match backend {
+        Backend::Builtin => Some(
+            crate::builtin::generate_host_key().map_err(AppError::Runtime)?,
+        ),
+        Backend::System(_) => None,
+    };
 
     // 1. one-time code + signaling room
     let code = match &opts.fixed_code {
@@ -123,6 +121,14 @@ async fn serve_once(
     sig.publish(&serde_json::to_string(&msg1)?).await?;
 
     let username = current_username();
+    let backend_name = match backend {
+        Backend::System(target) => format!("system sshd ({target})"),
+        Backend::Builtin => "built-in ephemeral SSH (russh)".to_string(),
+    };
+    let backend_kind = match backend {
+        Backend::System(_) => "system",
+        Backend::Builtin => "builtin",
+    };
     emit(
         opts.json,
         "ready",
@@ -130,13 +136,13 @@ async fn serve_once(
             "event": "ready",
             "code": code.to_string(),
             "user": username,
-            "backend": "system",
-            "target": target.to_string(),
+            "backend": backend_kind,
+            "target": match backend { Backend::System(t) => t.to_string(), Backend::Builtin => String::new() },
             "expires_in": opts.ttl.as_secs(),
         }),
         &format!(
             "pake-ssh {VERSION} — share this one-time code:\n\n    {}\n\n    user: {username}   \
-             backend: system sshd ({target})\n    expires in {}s\nwaiting for incoming connection...",
+             backend: {backend_name}\n    expires in {}s\nwaiting for incoming connection...",
             code,
             opts.ttl.as_secs(),
         ),
@@ -206,12 +212,20 @@ async fn serve_once(
     }
 
     // 7. Msg3: our confirmation MAC + encrypted endpoint & metadata.
+    let (host_key_fp, host_pubkey) = match (&builtin_host_key, backend) {
+        (Some(key), Backend::Builtin) => {
+            let (line, fp) = crate::builtin::host_key_material(key);
+            (Some(fp), Some(line))
+        }
+        _ => (None, None),
+    };
     let my_payload = PeerPayload {
         endpoint_addr: my_addr,
         username: username.clone(),
         os: current_os(),
-        backend: "system".into(),
-        host_key_fp: None,
+        backend: backend_kind.to_string(),
+        host_key_fp: host_key_fp.clone(),
+        host_pubkey,
     };
     let msg3 = Msg3 {
         v: PROTOCOL_VERSION,
@@ -279,16 +293,26 @@ async fn serve_once(
             "peer_user": peer.username,
             "transport": if opts.no_relay { "direct" } else { "p2p-or-relay" },
         }),
-        &format!("session connected — bridging to {target}"),
+        &format!("session connected — {backend_name}"),
     );
 
-    // 9. bridge the authenticated QUIC stream to the local sshd.
-    let tcp = tokio::net::TcpStream::connect(target)
-        .await
-        .map_err(|e| AppError::Backend(format!("local sshd {target} refused: {e}")))?;
-    tcp.set_nodelay(true).ok();
+    // 9. bridge the authenticated QUIC stream to the SSH backend.
+    let res = match backend {
+        Backend::System(target) => {
+            let tcp = tokio::net::TcpStream::connect(target)
+                .await
+                .map_err(|e| AppError::Backend(format!("local sshd {target} refused: {e}")))?;
+            tcp.set_nodelay(true).ok();
+            bridge_bidir(quic_recv, quic_send, Box::new(tcp), "serve").await
+        }
+        Backend::Builtin => {
+            let host_key = builtin_host_key
+                .expect("builtin host key was generated at session start");
+            let joined = tokio::io::join(quic_recv, quic_send);
+            crate::builtin::run(joined, &username, host_key).await
+        }
+    };
 
-    let res = bridge_bidir(quic_recv, quic_send, Box::new(tcp), "serve").await;
     emit(
         opts.json,
         "disconnected",
@@ -338,6 +362,9 @@ pub struct ConnectOpts {
     pub local_port: u16,
     pub strict_host_key: StrictHostKey,
     pub user: Option<String>,
+    /// Extra ssh options inserted before the destination (e.g. `-tt`).
+    pub ssh_opts: Vec<String>,
+    /// Remote command words placed after the destination.
     pub ssh_args: Vec<String>,
 }
 
@@ -489,6 +516,7 @@ async fn dial(
         os: current_os(),
         backend: String::new(),
         host_key_fp: None,
+        host_pubkey: None,
     };
     let msg2 = Msg2 {
         v: PROTOCOL_VERSION,
@@ -554,6 +582,9 @@ async fn dial(
         "pake-ssh: peer is {}@{} (backend: {})",
         peer.username, peer.os, peer.backend
     );
+    if let Some(fp) = &peer.host_key_fp {
+        eprintln!("pake-ssh: peer host key: {fp}");
+    }
 
     // Dial the iroh endpoint over QUIC (hole punch + relay fallback).
     let conn = ep
@@ -612,9 +643,16 @@ async fn client_session(
                     .map_err(|e| AppError::Runtime(format!("binding IPC socket: {e}")))?;
                 let proxy = format!(
                     "{} proxy --unix {}",
-                    std::env::current_exe()
-                        .map(|p| p.to_string_lossy().into_owned())
-                        .unwrap_or_else(|_| "pake-ssh".into()),
+                    // Allow an explicit override (tests point this at the
+                    // real CLI binary since current_exe() is the harness).
+                    std::env::var("PAKE_SSH_PROXY_BIN")
+                        .ok()
+                        .or_else(|| {
+                            std::env::current_exe()
+                                .ok()
+                                .map(|p| p.to_string_lossy().into_owned())
+                        })
+                        .unwrap_or_else(|| "pake-ssh".into()),
                     shell_quote(&path.to_string_lossy())
                 );
                 (
@@ -632,20 +670,52 @@ async fn client_session(
             }
         };
 
+    // Optional: pin the inner SSH layer to the PAKE-exchanged host key. The
+    // builtin backend advertises its ephemeral public key inside the
+    // authenticated Msg3 envelope, so a temporary known_hosts entry turns
+    // `--strict-host-key accept-new|yes` into genuine end-to-end verification.
+    let mut pinned_known_hosts: Option<std::path::PathBuf> = None;
+    if opts.strict_host_key != StrictHostKey::No {
+        if let Some(pubkey) = &peer.host_pubkey {
+            let kh_path = std::env::temp_dir().join(format!(
+                "pake-ssh-known-hosts-{}.txt",
+                hex::encode::<[u8; 8]>(rand::random())
+            ));
+            let content = format!(
+                // Both destination forms we may present to ssh.
+                "pake-ssh-session {pubkey}\n127.0.0.1 {pubkey}\n"
+            );
+            std::fs::write(&kh_path, content)
+                .map_err(|e| AppError::Runtime(format!("writing pinned known_hosts: {e}")))?;
+            pinned_known_hosts = Some(kh_path);
+        }
+    }
+
     // Spawn ssh attached to the ingress.
     let mut cmd = tokio::process::Command::new(&opts.ssh_bin);
-    cmd.arg("-o").arg(format!(
-        "StrictHostKeyChecking={}",
-        match opts.strict_host_key {
-            StrictHostKey::No => "no",
-            StrictHostKey::AcceptNew => "accept-new",
-            StrictHostKey::Yes => "yes",
+    if let Some(kh) = &pinned_known_hosts {
+        // Real verification against the PAKE-exchanged key.
+        cmd.arg("-o")
+            .arg(format!("UserKnownHostsFile={}", kh.display()))
+            .arg("-o")
+            .arg("StrictHostKeyChecking=yes");
+    } else {
+        cmd.arg("-o").arg(format!(
+            "StrictHostKeyChecking={}",
+            match opts.strict_host_key {
+                StrictHostKey::No => "no",
+                StrictHostKey::AcceptNew => "accept-new",
+                StrictHostKey::Yes => "yes",
+            }
+        ));
+        if opts.strict_host_key == StrictHostKey::No {
+            cmd.arg("-o").arg("UserKnownHostsFile=/dev/null");
         }
-    ));
-    if opts.strict_host_key == StrictHostKey::No {
-        cmd.arg("-o").arg("UserKnownHostsFile=/dev/null");
     }
     for a in ssh_extra.drain(..) {
+        cmd.arg(a);
+    }
+    for a in &opts.ssh_opts {
         cmd.arg(a);
     }
     cmd.arg(&ssh_dest);
@@ -710,11 +780,16 @@ async fn client_session(
         eprintln!("[debug] quic connection closed");
     }
 
-    match status.code() {
+    let result = match status.code() {
         Some(0) => Ok(()),
         Some(n) => Err(AppError::Runtime(format!("ssh exited with status {n}"))),
         None => Err(AppError::Runtime("ssh was terminated by a signal".into())),
+    };
+    // Clean up the temporary pinned known_hosts file, if any.
+    if let Some(kh) = pinned_known_hosts.as_ref() {
+        let _ = std::fs::remove_file(kh);
     }
+    result
 }
 
 /// Best-effort POSIX shell quoting for the ProxyCommand argument.

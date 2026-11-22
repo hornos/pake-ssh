@@ -168,9 +168,14 @@ pub struct PeerPayload {
     pub os: String,
     /// "system" | "builtin"
     pub backend: String,
-    /// Optional SSH host key fingerprint advertised by the builtin backend.
+    /// SHA256 host key fingerprint advertised by the builtin backend.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host_key_fp: Option<String>,
+    /// Full OpenSSH public-key line of the builtin backend's ephemeral
+    /// host key, letting the client pin the inner SSH layer to the
+    /// PAKE-exchanged key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_pubkey: Option<String>,
 }
 
 #[cfg(test)]
