@@ -1,0 +1,143 @@
+# M4: standalone single-binary release builds (spec §8.2).
+#
+# Artifacts per tag:
+#   pake-ssh-v<ver>-<target>.tar.gz       — headless CLI, static where possible
+#   pake-ssh-gui-v<ver>-<target>.tar.gz   — QuickSupport GUI build (feature: gui)
+#
+# The GUI build links the platform's native windowing stack (X11/Wayland via
+# the system glibc on Linux, AppKit on macOS, Win32 on Windows); the CLI
+# build is the zero-runtime-dependency static binary (musl on Linux).
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-linux:
+    name: Linux ${{ matrix.target }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-musl
+            arch: x86_64
+          - target: aarch64-unknown-linux-musl
+            arch: aarch64
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+      - name: Install cross
+        run: cargo install cross --locked || true
+      - name: Static CLI build (musl)
+        run: cross build --locked --release --target ${{ matrix.target }}
+      - name: GUI build (gnu)
+        run: |
+          sudo apt-get update && sudo apt-get install -y \
+            libxkbcommon-dev libwayland-dev libx11-dev libxcb1-dev \
+            libxkbcommon-x11-0 libssl-dev
+          rustup target add ${{ matrix.arch }}-unknown-linux-gnu
+          cargo build --locked --release --features gui --target ${{ matrix.arch }}-unknown-linux-gnu
+      - name: Package
+        run: |
+          VER=${GITHUB_REF_NAME#v}
+          TARGET=${{ matrix.target }}
+          GUI_TARGET=${{ matrix.arch }}-unknown-linux-gnu
+          mkdir -p dist
+          tar -czf dist/pake-ssh-v${VER}-${TARGET}.tar.gz \
+            -C target/${TARGET}/release pake-ssh README.md
+          tar -czf dist/pake-ssh-gui-v${VER}-${GUI_TARGET}.tar.gz \
+            -C target/${GUI_TARGET}/release pake-ssh README.md
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-${{ matrix.arch }}
+          path: dist/*
+
+  build-macos:
+    name: macOS universal
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-apple-darwin,aarch64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+      - name: CLI (both arches + lipo)
+        run: |
+          cargo build --locked --release --target x86_64-apple-darwin
+          cargo build --locked --release --target aarch64-apple-darwin
+          lipo -create -output pake-ssh \
+            target/x86_64-apple-darwin/release/pake-ssh \
+            target/aarch64-apple-darwin/release/pake-ssh
+      - name: GUI (both arches + lipo)
+        run: |
+          cargo build --locked --release --features gui --target x86_64-apple-darwin
+          cargo build --locked --release --features gui --target aarch64-apple-darwin
+          lipo -create -output pake-ssh-gui \
+            target/x86_64-apple-darwin/release/pake-ssh \
+            target/aarch64-apple-darwin/release/pake-ssh
+      - name: Package
+        run: |
+          VER=${GITHUB_REF_NAME#v}
+          mkdir -p dist
+          tar -czf dist/pake-ssh-v${VER}-macos-universal.tar.gz pake-ssh README.md
+          mv pake-ssh-gui pake-ssh
+          tar -czf dist/pake-ssh-gui-v${VER}-macos-universal.tar.gz pake-ssh README.md
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos-universal
+          path: dist/*
+
+  build-windows:
+    name: Windows
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: CLI build
+        run: cargo build --locked --release
+      - name: GUI build
+        run: cargo build --locked --release --features gui
+      - name: Package
+        shell: bash
+        run: |
+          VER=${GITHUB_REF_NAME#v}
+          mkdir -p dist
+          cargo build --locked --release
+          cp target/release/pake-ssh.exe ./pake-ssh.exe
+          7z a dist/pake-ssh-v${VER}-x86_64-windows.zip ./pake-ssh.exe README.md
+          cargo build --locked --release --features gui
+          cp target/release/pake-ssh.exe ./pake-ssh.exe
+          7z a dist/pake-ssh-gui-v${VER}-x86_64-windows.zip ./pake-ssh.exe README.md
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-x86_64
+          path: dist/*
+
+  publish:
+    name: Publish release
+    needs: [build-linux, build-macos, build-windows]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+      - name: Inspect
+        run: find artifacts -type f | sort
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: artifacts/*
+          generate_release_notes: true

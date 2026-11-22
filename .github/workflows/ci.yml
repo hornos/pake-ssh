@@ -1,0 +1,44 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test:
+    name: Test (linux)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Unit + end-to-end tests (offline)
+        run: cargo test --locked
+      - name: Clippy
+        run: cargo clippy --locked --all-features -- -D warnings
+
+  build:
+    name: Build (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Headless CLI build
+        run: cargo build --locked --release
+      - name: QuickSupport GUI build (feature: gui)
+        run: cargo build --locked --release --features gui
+      - name: Smoke test CLI
+        shell: bash
+        run: |
+          ./target/release/pake-ssh --version
+          ./target/release/pake-ssh serve --help >/dev/null
+          ./target/release/pake-ssh connect --help >/dev/null
