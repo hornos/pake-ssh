@@ -192,12 +192,7 @@ async fn mailbox_session(
     inner: Arc<Inner>,
     cmd_rx: UnboundedReceiver<WhCmd>,
 ) {
-    let result = mailbox_session_inner(relay_url, slot, side, inner.clone(), cmd_rx).await;
-    if let Err(e) = result {
-        if std::env::var("PAKE_SSH_DEBUG").is_ok() {
-            eprintln!("[wormhole] session ended: {e}");
-        }
-    }
+    let _ = mailbox_session_inner(relay_url, slot, side, inner.clone(), cmd_rx).await;
 }
 
 async fn mailbox_session_inner(
@@ -213,9 +208,6 @@ async fn mailbox_session_inner(
     let (mut sink, mut stream) = ws.split();
     let mut close_rx = inner.close_tx.subscribe();
 
-    if std::env::var("PAKE_SSH_DEBUG").is_ok() {
-        eprintln!("[wormhole] connected, binding as side {side}");
-    }
     // bind → claim; `claimed` will trigger `open`.
     let bind = serde_json::json!({
         "type": "bind",
@@ -299,10 +291,6 @@ async fn mailbox_session_inner(
 }
 
 fn handle_mailbox_text(inner: &Arc<Inner>, side: &str, text: &str) -> Outbound {
-    let debug = std::env::var("PAKE_SSH_DEBUG").is_ok();
-    if debug {
-        eprintln!("[wormhole] <- {text}");
-    }
     let v: serde_json::Value = match serde_json::from_str(text) {
         Ok(v) => v,
         Err(_) => return Outbound::None,
@@ -341,21 +329,9 @@ fn handle_mailbox_text(inner: &Arc<Inner>, side: &str, text: &str) -> Outbound {
             }
             Outbound::None
         }
-        Some("error") => {
-            let err = v.get("error").and_then(|e| e.as_str()).unwrap_or("unknown");
-            if std::env::var("PAKE_SSH_DEBUG").is_ok() {
-                eprintln!("[wormhole] server error: {err}");
-            }
-            Outbound::None
-        }
+        Some("error") => Outbound::None, // surfaced via publish/wait_ready timeouts
         Some("closed") | Some("released") => Outbound::None,
-        Some(other) => {
-            if std::env::var("PAKE_SSH_DEBUG").is_ok() {
-                eprintln!("[wormhole] ignoring message type `{other}`");
-            }
-            Outbound::None
-        }
-        None => Outbound::None,
+        Some(_) | None => Outbound::None,
     }
 }
 
@@ -389,10 +365,7 @@ async fn connect_with_retry(
         let connector = tls_connector().map_err(|e| format!("tls setup: {e}"))?;
         match connect_async_tls_with_config(request, None, false, Some(connector)).await {
             Ok(ws) => return Ok(ws),
-            Err(e) => {
-                if std::env::var("PAKE_SSH_DEBUG").is_ok() {
-                    eprintln!("[wormhole] connect failed: {e}");
-                }
+            Err(_) => {
                 tokio::time::sleep(backoff).await;
                 backoff = (backoff * 2).min(Duration::from_secs(5));
             }

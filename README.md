@@ -148,9 +148,8 @@ connect tab that opens your terminal emulator (`$TERMINAL`,
 ## Development
 
 ```bash
-cargo test            # 23 unit tests + 4 offline end-to-end session tests
-PAKE_SSH_DEBUG=1 cargo test --test e2e -- --nocapture   # relay/bridge traces
-cargo build --release                 # headless CLI (~16 MB)
+cargo test            # 26 unit tests + 4 offline end-to-end session tests
+cargo build --release                 # headless CLI (~21 MB, production)
 cargo build --release --features gui  # QuickSupport GUI build
 ```
 

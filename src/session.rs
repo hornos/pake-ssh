@@ -314,7 +314,7 @@ async fn serve_once(
                 .await
                 .map_err(|e| AppError::Backend(format!("local sshd {target} refused: {e}")))?;
             tcp.set_nodelay(true).ok();
-            bridge_bidir(quic_recv, quic_send, Box::new(tcp), "serve").await
+            bridge_bidir(quic_recv, quic_send, Box::new(tcp)).await
         }
         Backend::Builtin => {
             let host_key = builtin_host_key
@@ -901,9 +901,6 @@ async fn client_session(
             Ingress::Unix { path, .. } => format!("IPC {}", path.display()),
         },
     );
-    if std::env::var("PAKE_SSH_DEBUG").is_ok() {
-        eprintln!("[debug] ssh cmdline: {:?}", cmd);
-    }
     let mut child = cmd
         .spawn()
         .map_err(|e| AppError::Runtime(format!("spawning `{}`: {e}", opts.ssh_bin)))?;
@@ -931,21 +928,15 @@ async fn client_session(
     .await
     .map_err(|_| AppError::Runtime("ssh did not attach to the ingress in time".into()))??;
 
-    let bridge = tokio::spawn(bridge_bidir(quic_recv, quic_send, local, "client"));
+    let bridge = tokio::spawn(bridge_bidir(quic_recv, quic_send, local));
 
     // The session lives and dies with the ssh child process.
     let status = child
         .wait()
         .await
         .map_err(|e| AppError::Runtime(format!("waiting for ssh: {e}")))?;
-    if std::env::var("PAKE_SSH_DEBUG").is_ok() {
-        eprintln!("[debug] ssh child exited: {status:?}");
-    }
     bridge.abort();
     let _ = conn.closed().await;
-    if std::env::var("PAKE_SSH_DEBUG").is_ok() {
-        eprintln!("[debug] quic connection closed");
-    }
 
     let result = match status.code() {
         Some(0) => Ok(()),
@@ -984,41 +975,23 @@ enum Ingress {
 /// Bidirectional byte pipe between a QUIC stream pair and a local I/O
 /// object. Ends when either side reaches EOF (SSH-style half-close on the
 /// local→QUIC direction via `finish()`).
-async fn bridge_bidir(
-    mut quic_recv: RecvStream,
-    quic_send: SendStream,
-    io: BoxedIo,
-    debug_label: &'static str,
-) -> Result<()> {
-    let debug = std::env::var("PAKE_SSH_DEBUG").is_ok();
+async fn bridge_bidir(mut quic_recv: RecvStream, quic_send: SendStream, io: BoxedIo) -> Result<()> {
     let (io_r, mut io_w) = tokio::io::split(io);
     let upstream = tokio::spawn(async move {
         let mut quic_send = quic_send;
         let mut io_r = io_r;
         let res = tokio::io::copy(&mut io_r, &mut quic_send).await;
-        if std::env::var("PAKE_SSH_DEBUG").is_ok() {
-            eprintln!("[bridge:{debug_label}] local→quic done: {res:?}");
-        }
         // Half-close so the peer sees EOF when the local side is done.
-        let f = quic_send.finish();
-        if std::env::var("PAKE_SSH_DEBUG").is_ok() {
-            eprintln!("[bridge:{debug_label}] finish(): {f:?}");
-        }
+        let _ = quic_send.finish();
         res
     });
     let downstream = tokio::io::copy(&mut quic_recv, &mut io_w).await;
-    if debug {
-        eprintln!("[bridge:{debug_label}] quic→local done: {downstream:?}");
-    }
     // Signal EOF toward the local peer as soon as the QUIC side ends —
     // a well-behaved sshd/echo peer finishes up and closes, which then
     // completes the local→QUIC copy below. Awaiting the upstream copy
     // first would deadlock against any half-close-aware peer.
     let _ = io_w.shutdown().await;
     let _ = upstream.await;
-    if debug {
-        eprintln!("[bridge:{debug_label}] both directions complete");
-    }
     match downstream {
         Ok(_) => Ok(()),
         Err(e) => Err(AppError::Runtime(format!("session I/O error: {e}"))),

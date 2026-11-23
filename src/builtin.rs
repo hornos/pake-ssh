@@ -48,9 +48,7 @@ impl russh::server::Server for BuiltinServer {
     }
 
     fn handle_session_error(&mut self, error: SshError) {
-        if std::env::var("PAKE_SSH_DEBUG").is_ok() {
-            eprintln!("[builtin-sshd] session error: {error}");
-        }
+        eprintln!("pake-ssh: built-in ssh session error: {error}");
     }
 }
 
@@ -210,9 +208,7 @@ impl Handler for SessionHandler {
         match self.spawn_pty(channel, handle, &mut cmd).await {
             Ok(()) => Ok(()),
             Err(e) => {
-                if std::env::var("PAKE_SSH_DEBUG").is_ok() {
-                    eprintln!("[builtin-sshd] spawn shell failed: {e}");
-                }
+                eprintln!("pake-ssh: spawning shell failed: {e}");
                 Err(SshError::Disconnect)
             }
         }
@@ -240,9 +236,7 @@ impl Handler for SessionHandler {
         match result {
             Ok(()) => Ok(()),
             Err(e) => {
-                if std::env::var("PAKE_SSH_DEBUG").is_ok() {
-                    eprintln!("[builtin-sshd] exec failed: {e}");
-                }
+                eprintln!("pake-ssh: spawning command failed: {e}");
                 Err(SshError::Disconnect)
             }
         }
@@ -256,8 +250,8 @@ impl Handler for SessionHandler {
     ) -> Result<(), Self::Error> {
         // sftp lands with russh-sftp integration (tracked in README); fail
         // politely so ssh reports "subsystem request failed".
-        if std::env::var("PAKE_SSH_DEBUG").is_ok() {
-            eprintln!("[builtin-sshd] subsystem `{name}` requested (unimplemented)");
+        if name == "sftp" {
+            eprintln!("pake-ssh: the sftp subsystem is not implemented in this build");
         }
         session.channel_failure(channel)?;
         Ok(())

@@ -59,14 +59,6 @@ pub async fn endpoint_addr(ep: &Endpoint) -> Result<iroh::EndpointAddr> {
     loop {
         let addr = watcher.get();
         if addr.relay_urls().next().is_some() || addr.ip_addrs().next().is_some() {
-            if std::env::var("PAKE_SSH_DEBUG").is_ok() {
-                eprintln!(
-                    "[debug] endpoint addr ready after {:?}: {} relay(s), {} ip addr(s)",
-                    ADDR_READY_TIMEOUT - deadline.saturating_duration_since(Instant::now()),
-                    addr.relay_urls().count(),
-                    addr.ip_addrs().count()
-                );
-            }
             return Ok(addr);
         }
         if Instant::now() >= deadline {

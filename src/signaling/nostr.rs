@@ -212,11 +212,11 @@ impl NostrSignaling {
             sub_id,
         });
 
-        for (idx, url) in relay_urls.into_iter().enumerate() {
+        for url in relay_urls {
             let (cmd_tx, cmd_rx) = unbounded_channel::<RelayCmd>();
             inner.relay_cmds.lock().unwrap().push(cmd_tx);
             let inner = inner.clone();
-            tokio::spawn(relay_task(idx, url, inner, cmd_rx));
+            tokio::spawn(relay_task(url, inner, cmd_rx));
         }
 
         NostrSignaling { inner, rx }
@@ -326,40 +326,32 @@ impl Drop for NostrSignaling {
     }
 }
 
-async fn relay_task(idx: usize, url: String, inner: Arc<Inner>, cmd_rx: UnboundedReceiver<RelayCmd>) {
+async fn relay_task(url: String, inner: Arc<Inner>, cmd_rx: UnboundedReceiver<RelayCmd>) {
     let deadline = Instant::now() + RELAY_CONNECT_BUDGET;
     let mut backoff = Duration::from_secs(1);
     let (ws_stream, _resp) = loop {
         if Instant::now() >= deadline {
-            log_debug(idx, &url, "giving up after connect budget");
-            return;
+                    return;
         }
         match connect_relay(&url).await {
             Ok(ws) => break ws,
-            Err(e) => {
-                log_debug(idx, &url, &format!("connect failed: {e}"));
+            Err(_) => {
                 tokio::time::sleep(backoff).await;
                 backoff = (backoff * 2).min(Duration::from_secs(5));
             }
         }
     };
-    log_debug(idx, &url, "connected");
 
     let live_tx = inner.live_tx.clone();
     live_tx.send_modify(|v| *v += 1);
     let close_rx = inner.close_tx.subscribe();
 
-    let result = relay_session(idx, url.clone(), inner.clone(), cmd_rx, ws_stream, close_rx).await;
+    let _ = relay_session(inner.clone(), cmd_rx, ws_stream, close_rx).await;
 
     live_tx.send_modify(|v| *v = v.saturating_sub(1));
-    if let Err(e) = result {
-        log_debug(idx, &url, &format!("session ended: {e}"));
-    }
 }
 
 async fn relay_session(
-    idx: usize,
-    url: String,
     inner: Arc<Inner>,
     mut cmd_rx: UnboundedReceiver<RelayCmd>,
     ws_stream: tokio_tungstenite::WebSocketStream<
@@ -382,7 +374,6 @@ async fn relay_session(
     sink.send(WsMessage::text(req.to_string()))
         .await
         .map_err(|e| e.to_string())?;
-    log_debug(idx, &url, "subscribed");
 
     let mut pending_id: Option<String> = None;
 
@@ -411,7 +402,7 @@ async fn relay_session(
                 None => return Ok(()),
                 Some(Err(e)) => return Err(e.to_string()),
                 Some(Ok(WsMessage::Text(text))) => {
-                    handle_relay_text(idx, &url, &inner, &mut pending_id, &text);
+                    handle_relay_text(&inner, &mut pending_id, &text);
                 }
                 Some(Ok(WsMessage::Ping(p))) => {
                     sink.send(WsMessage::Pong(p)).await.map_err(|e| e.to_string())?;
@@ -422,13 +413,7 @@ async fn relay_session(
     }
 }
 
-fn handle_relay_text(
-    idx: usize,
-    url: &str,
-    inner: &Arc<Inner>,
-    pending_id: &mut Option<String>,
-    text: &str,
-) {
+fn handle_relay_text(inner: &Arc<Inner>, pending_id: &mut Option<String>, text: &str) {
     let v: serde_json::Value = match serde_json::from_str(text) {
         Ok(v) => v,
         Err(_) => return,
@@ -443,7 +428,6 @@ fn handle_relay_text(
                 return;
             };
             if !event.verify(&inner.room_tags) {
-                log_debug(idx, url, "dropping invalid event");
                 return;
             }
             // dedup across relays
@@ -464,27 +448,11 @@ fn handle_relay_text(
         Some("OK") => {
             let id = arr.get(1).and_then(|x| x.as_str()).unwrap_or_default();
             let ok = arr.get(2).and_then(|x| x.as_bool()).unwrap_or(false);
-            let reason = arr
-                .get(3)
-                .and_then(|x| x.as_str())
-                .unwrap_or_default()
-                .to_string();
             if pending_id.as_deref() == Some(id) {
-                if std::env::var("PAKE_SSH_DEBUG").is_ok() {
-                    eprintln!("[relay {idx} {url}] publish ack ok={ok} reason={reason:?}");
-                }
                 if let Some(ack) = inner.current_ack.lock().unwrap().clone() {
                     let _ = ack.send(ok);
                 }
-            } else if !ok {
-                log_debug(idx, url, &format!("relay rejected event {id}: {reason}"));
             }
-        }
-        Some("CLOSED") => {
-            log_debug(idx, url, &format!("subscription closed: {}", arr.get(2).and_then(|x| x.as_str()).unwrap_or("?")));
-        }
-        Some("NOTICE") => {
-            log_debug(idx, url, &format!("notice: {}", arr.get(1).and_then(|x| x.as_str()).unwrap_or("?")));
         }
         _ => {}
     }
@@ -528,9 +496,3 @@ fn tls_connector() -> Result<Connector> {
     Ok(Connector::Rustls(std::sync::Arc::new(config)))
 }
 
-fn log_debug(idx: usize, url: &str, msg: &str) {
-    // Relay chatter is kept on stderr, behind an env var for debugging.
-    if std::env::var("PAKE_SSH_DEBUG").is_ok() {
-        eprintln!("[relay {idx} {url}] {msg}");
-    }
-}
