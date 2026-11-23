@@ -178,6 +178,34 @@ pub struct PeerPayload {
     pub host_pubkey: Option<String>,
 }
 
+/// Validate a peer-advertised OpenSSH public-key line before it is trusted
+/// anywhere (e.g. written into a pinned `known_hosts` file): exactly one
+/// line, `<algo> <base64>` with a sane algorithm name. Returns `None` for
+/// anything that could smuggle extra lines or odd bytes.
+pub fn validate_host_pubkey(line: &str) -> Option<&str> {
+    let line = line.trim();
+    if line.contains('\n') || line.contains('\r') || line.len() > 4096 {
+        return None;
+    }
+    let mut parts = line.split_whitespace();
+    let algo = parts.next()?;
+    let body = parts.next()?;
+    if parts.next().is_some() {
+        return None; // trailing comment junk — reject to be strict
+    }
+    if algo.is_empty()
+        || !algo
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.'))
+    {
+        return None;
+    }
+    if body.is_empty() || !body.chars().all(|c| c.is_ascii_alphanumeric() || c == '=' || c == '+' || c == '/') {
+        return None;
+    }
+    Some(line)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -228,5 +256,36 @@ mod tests {
             enc_addr_connect: hex::encode([]),
         };
         assert!(m.mac_connect_bytes().is_err());
+    }
+}
+
+#[cfg(test)]
+mod host_pubkey_validation_tests {
+    use super::validate_host_pubkey;
+
+    #[test]
+    fn accepts_normal_openssh_lines() {
+        assert!(validate_host_pubkey("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIPpJ0mJXy1L2r0Z+7sGv1Hq3Wd1fQ2wS4mR9uK8bI6Yc").is_some());
+        assert!(validate_host_pubkey("  ssh-ed25519 AAAAC3Nza=  ").is_some()); // trimmed
+    }
+
+    #[test]
+    fn rejects_newline_injection() {
+        // The classic known_hosts smuggling attempt.
+        assert!(validate_host_pubkey(
+            "ssh-ed25519 AAAA\n* ssh-ed25519 ATTACKERKEY"
+        )
+        .is_none());
+        assert!(validate_host_pubkey("ssh-ed25519 AAAA\r\n* ssh-ed25519 AAAA").is_none());
+    }
+
+    #[test]
+    fn rejects_malformed_lines() {
+        assert!(validate_host_pubkey("").is_none());
+        assert!(validate_host_pubkey("ssh-ed25519").is_none()); // no body
+        assert!(validate_host_pubkey("ssh-ed25519 AAAA extra junk here").is_none());
+        assert!(validate_host_pubkey("weird;algo AAAA").is_none()); // bad algo charset
+        assert!(validate_host_pubkey("ssh-ed25519 n0t!base64").is_none());
+        assert!(validate_host_pubkey(&format!("ssh-ed25519 {}", "A".repeat(5000))).is_none());
     }
 }

@@ -169,12 +169,19 @@ async fn serve_once(
     };
 
     // 5. derive keys, verify key confirmation (constant time, one attempt).
-    let connect_nonce = msg2.nonce_bytes()?;
-    let y_star = msg2.y_star_bytes()?;
+    // Malformed fields still consume the single attempt — the room is
+    // single-shot by design, so attacker junk cannot probe-and-retry.
+    let fail_attempt = |what: &str| {
+        AppError::Auth(format!("Msg2 candidate consumed the single attempt: malformed {what}"))
+    };
+    let connect_nonce = msg2.nonce_bytes().map_err(|_| fail_attempt("connect_nonce"))?;
+    let y_star = msg2.y_star_bytes().map_err(|_| fail_attempt("y_star"))?;
+    let offered_mac_connect =
+        msg2.mac_connect_bytes().map_err(|_| fail_attempt("mac_connect"))?;
     let shared = spake_b.finish(&y_star)?;
     let keys = derive_session_keys(&shared, &serve_nonce, &connect_nonce, &x_star, &y_star);
     let expected = mac_connect(&keys, &serve_nonce, &x_star, &connect_nonce, &y_star);
-    if !ct_eq(&expected, &msg2.mac_connect_bytes()?) {
+    if !ct_eq(&expected, &offered_mac_connect) {
         // Hard bailout: wrong code or active MITM guess. Never retry.
         return Err(AppError::Auth(
             "key confirmation failed — wrong code or tampering; aborting (single-attempt bailout)"
@@ -183,7 +190,9 @@ async fn serve_once(
     }
     let peer: PeerPayload = serde_json::from_slice(&aead_open(
         &keys.k_sig_aead,
-        &msg2.enc_addr_connect_bytes()?,
+        &msg2
+            .enc_addr_connect_bytes()
+            .map_err(|_| fail_attempt("enc_addr_connect"))?,
     )?)
     .map_err(|e| AppError::Auth(format!("peer payload undecodable: {e}")))?;
 
@@ -624,9 +633,15 @@ async fn dial(
     sig: &mut Box<dyn Signaling>,
     m1: &Msg1,
 ) -> Result<(iroh::endpoint::Connection, crypto::SessionKeys, PeerPayload)> {
-    // Lock onto this single serve_nonce (spec §5.3 step 2).
-    let serve_nonce = m1.nonce_bytes()?;
-    let x_star = m1.x_star_bytes()?;
+    // Lock onto this single serve_nonce (spec §5.3 step 2). Malformed fields
+    // make this a bad candidate (relay junk), not an auth failure.
+    let bad_candidate = |what: &str| {
+        AppError::Signaling(format!("bad Msg1 candidate: malformed {what}"))
+    };
+    let serve_nonce = m1
+        .nonce_bytes()
+        .map_err(|_| bad_candidate("serve_nonce"))?;
+    let x_star = m1.x_star_bytes().map_err(|_| bad_candidate("x_star"))?;
 
     // connect plays SPAKE2 side A; its outbound message is Y*.
     let (spake_a, y_star) = Spake2::<Ed25519Group>::start_a(
@@ -636,8 +651,14 @@ async fn dial(
     );
     let connect_nonce: Nonce128 = rand::random();
 
-    // Shared secret and session keys.
-    let shared = spake_a.finish(&x_star)?;
+    // Shared secret and session keys. A structurally invalid blinded point
+    // makes this a *bad candidate* (junk a hostile relay may have flooded
+    // the room with), not a failed key confirmation: the single-attempt
+    // bailout per spec §5.3 belongs to MAC mismatches, so we skip to the
+    // next candidate instead of hard-bailing.
+    let shared = spake_a
+        .finish(&x_star)
+        .map_err(|e| AppError::Signaling(format!("bad Msg1 candidate: {e}")))?;
     let keys = derive_session_keys(&shared, &serve_nonce, &connect_nonce, &x_star, &y_star);
     let mac_connect_v = mac_connect(&keys, &serve_nonce, &x_star, &connect_nonce, &y_star);
 
@@ -663,7 +684,11 @@ async fn dial(
     sig.publish(&serde_json::to_string(&msg2)?).await?;
 
     // Wait for Msg3 from the serve peer (ignore unrelated traffic).
+    // Verification happens inside the loop: a Msg3 with malformed fields is
+    // skipped (relay junk), while a *parseable* Msg3 with a wrong MAC is
+    // the hard single-attempt bailout from spec §5.3.
     let deadline = Instant::now() + MSG3_WAIT;
+    let expected_serve_mac = mac_serve(&keys, &mac_connect_v);
     let msg3 = loop {
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
@@ -675,7 +700,20 @@ async fn dial(
         }
         match tokio::time::timeout(remaining, sig.recv()).await {
             Ok(Some(ReceivedMsg { content, .. })) => match decode_msg(&content) {
-                Ok(Inbound::M3(m3)) => break m3,
+                Ok(Inbound::M3(m3)) => {
+                    // Malformed fields = junk; keep waiting.
+                    let Ok(offered_mac) = m3.mac_serve_bytes() else {
+                        continue;
+                    };
+                    if !ct_eq(&expected_serve_mac, &offered_mac) {
+                        return Err(AppError::Auth(
+                            "key confirmation from the host failed — wrong code or a relay \
+                             attacker (single-attempt bailout)"
+                                .into(),
+                        ));
+                    }
+                    break m3;
+                }
                 Ok(_) => continue,
                 Err(_) => continue,
             },
@@ -693,16 +731,8 @@ async fn dial(
             }
         }
     };
-
-    // Verify serve's key confirmation — single attempt, constant time.
-    let expected = mac_serve(&keys, &mac_connect_v);
-    if !ct_eq(&expected, &msg3.mac_serve_bytes()?) {
-        return Err(AppError::Auth(
-            "key confirmation from the host failed — wrong code or a relay attacker \
-             (single-attempt bailout)"
-                .into(),
-        ));
-    }
+    // MAC verified above; a payload that still fails to parse is a protocol
+    // violation by the authenticated peer.
     let peer: PeerPayload = serde_json::from_slice(&aead_open(
         &keys.k_sig_aead,
         &msg3.enc_payload_serve_bytes()?,
@@ -805,9 +835,15 @@ async fn client_session(
     // builtin backend advertises its ephemeral public key inside the
     // authenticated Msg3 envelope, so a temporary known_hosts entry turns
     // `--strict-host-key accept-new|yes` into genuine end-to-end verification.
+    // The advertised line is validated first: it ends up in a file that ssh
+    // parses, so a peer cannot smuggle extra entries via newlines.
     let mut pinned_known_hosts: Option<std::path::PathBuf> = None;
     if opts.strict_host_key != StrictHostKey::No {
-        if let Some(pubkey) = &peer.host_pubkey {
+        if let Some(pubkey) = peer
+            .host_pubkey
+            .as_deref()
+            .and_then(crate::protocol::validate_host_pubkey)
+        {
             let kh_path = std::env::temp_dir().join(format!(
                 "pake-ssh-known-hosts-{}.txt",
                 hex::encode::<[u8; 8]>(rand::random())

@@ -165,6 +165,29 @@ Live verification performed: full serve/connect payload round-trips over
 the public Nostr relays (`nos.lol`, `relay.snort.social`) **and** the
 public Magic Wormhole mailbox (`relay.magic-wormhole.io`).
 
+### Security notes on dependencies
+
+The tree is scanned on every CI run with
+[safe-anything](https://github.com/erkamyaman/safe-anything) (code, secrets,
+configs, agent setups and every locked dependency against OSV.dev), with
+`--fail-on high` as the gate plus a SARIF upload to code scanning.
+
+As of the last scan there are no code, secret or config findings, and five
+transitive-dependency advisories — all INFO-level "crate is unmaintained"
+notices with **no known exploitable CVE and no patched version**:
+
+| Crate | Pulls in via | In headless CLI? | Fix owner |
+|---|---|---|---|
+| `chrono` | `iroh` → `netwatch` | yes | iroh (migrate to jiff/time) |
+| `ttf-parser` | `eframe` → `winit`/`ab_glyph` | no (GUI build only) | egui/winit (alternative: skrifa) |
+| `zvariant` + `zvariant_derive` | `eframe` → `accesskit` AT-SPI | no (GUI build only) | accesskit (merged into zbus 6) |
+| `zbus_names` | `eframe` → `accesskit` AT-SPI | no (GUI build only) | accesskit |
+
+These are tracked, not silenced: the CI scan keeps reporting them, and any
+high/critical finding (including a future CVE in any of these crates)
+fails the build. A clean scan is not a proof of safety — safe-anything
+matches known patterns.
+
 ### Milestones
 
 * **M1: hardened 3-word SPAKE2 & public Nostr signaling, iroh QUIC

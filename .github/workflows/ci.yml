@@ -21,6 +21,28 @@ jobs:
       - name: Clippy
         run: cargo clippy --locked --all-features -- -D warnings
 
+  security-scan:
+    name: Security scan (safe-anything)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install safe-anything
+        run: cargo install safe-anything --locked
+      # Gate on high/critical findings. The current transitive-dependency
+      # advisories (chrono, ttf-parser, zvariant*, zbus_names — all
+      # INFO-level "unmaintained" with no patched versions, owned by
+      # iroh/egui/accesskit upstream) surface in the output without
+      # failing the build; see README "Security notes on dependencies".
+      - name: Scan code, secrets, configs and dependencies (OSV.dev)
+        run: safe-anything . --fail-on high
+      - name: SARIF for code scanning
+        run: safe-anything . --sarif > safe-anything.sarif
+      - uses: github/codeql-action/upload-sarif@v4
+        if: always()
+        with:
+          sarif_file: safe-anything.sarif
+
   build:
     name: Build (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
