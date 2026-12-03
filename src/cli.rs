@@ -19,12 +19,12 @@ pub enum GuiTab {
     Connect,
 }
 
-/// Ad-hoc P2P SSH sessions authenticated by a one-time 3-word PAKE code.
+/// Ad-hoc P2P SSH sessions authenticated by a one-time 10-word code.
 #[derive(Debug, Parser)]
 #[command(
     name = "pake-ssh",
     version,
-    about = "Ad-hoc P2P SSH over untrusted public relays — share a 3-word code, get an SSH session",
+    about = "Ad-hoc P2P SSH over untrusted public relays — share a 10-word code, get an SSH session (post-quantum by default)",
     subcommand_negates_reqs = true
 )]
 pub struct Cli {
@@ -70,12 +70,21 @@ pub struct ServeArgs {
     pub target: String,
 
     /// Number of EFF longlist words appended to the slot id (minimum 3).
-    #[arg(long, default_value_t = 3)]
-    pub words: usize,
+    /// Defaults to 10 (the post-quantum minimum), or to 3 with `--no-pqc`.
+    #[arg(long)]
+    pub words: Option<usize>,
 
     /// Maximum lifetime of the unclaimed PAKE code, in seconds.
     #[arg(long, default_value_t = 180)]
     pub ttl: u64,
+
+    /// Allow non-post-quantum cryptography (protocol v1): a 3-word code,
+    /// SPAKE2 over Curve25519, and the default TLS groups. This mode is
+    /// NOT resistant to a quantum computer; it exists for compatibility
+    /// with peers that cannot run the post-quantum protocol. Both peers
+    /// must use the same mode.
+    #[arg(long)]
+    pub no_pqc: bool,
 
     /// Signaling backend (both peers must match).
     #[arg(long, value_enum, default_value_t = SignalingMode::Nostr)]
@@ -115,6 +124,11 @@ pub struct ServeArgs {
 pub struct ConnectArgs {
     /// The one-time PAKE code, e.g. 4321-amber-falcon-velvet.
     pub code: String,
+
+    /// Allow non-post-quantum cryptography (protocol v1): requires a 3-word
+    /// code from `pake-ssh serve --no-pqc` and must match the host's mode.
+    #[arg(long)]
+    pub no_pqc: bool,
 
     /// Signaling backend; must match the host's.
     #[arg(long, value_enum, default_value_t = SignalingMode::Nostr)]
@@ -168,4 +182,52 @@ pub struct ProxyArgs {
     /// Unix socket path of the connect session's ingress.
     #[arg(long)]
     pub unix: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn serve(args: &[&str]) -> ServeArgs {
+        match Cli::try_parse_from(["pake-ssh", "serve"].iter().chain(args))
+            .unwrap()
+            .cmd
+        {
+            Some(Cmd::Serve(a)) => a,
+            _ => panic!("not serve"),
+        }
+    }
+
+    fn connect(args: &[&str]) -> ConnectArgs {
+        match Cli::try_parse_from(["pake-ssh", "connect"].iter().chain(args))
+            .unwrap()
+            .cmd
+        {
+            Some(Cmd::Connect(a)) => a,
+            _ => panic!("not connect"),
+        }
+    }
+
+    #[test]
+    fn post_quantum_is_the_default() {
+        assert!(!serve(&[]).no_pqc);
+        assert!(!connect(&["7777-a-b-c"]).no_pqc);
+        assert!(serve(&[]).words.is_none());
+    }
+
+    #[test]
+    fn no_pqc_is_an_explicit_opt_out() {
+        assert!(serve(&["--no-pqc"]).no_pqc);
+        assert!(connect(&["7777-a-b-c", "--no-pqc"]).no_pqc);
+        assert!(serve(&["--no-pqc", "--words", "5"]).no_pqc);
+        assert_eq!(serve(&["--words", "12"]).words, Some(12));
+    }
+
+    #[test]
+    fn removed_flag_is_rejected() {
+        // `--pqc-only` no longer exists: post-quantum cannot be re-requested
+        // (it is the default), and the old spelling must not be silently
+        // accepted as something else.
+        assert!(Cli::try_parse_from(["pake-ssh", "serve", "--pqc-only"]).is_err());
+    }
 }

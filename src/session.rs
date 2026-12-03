@@ -1,23 +1,27 @@
 //! `serve` and `connect` session orchestration (spec §4.2, §4.3, §5.3, §6).
 
 use crate::backend::{self, Backend, BackendMode};
-use crate::code::PakeCode;
+use crate::code::{PakeCode, PQC_MIN_WORDS};
 use crate::crypto::{
-    self, aead_open, aead_seal, ct_eq, derive_session_keys, mac_connect, mac_serve,
-    stream_bind_token, Nonce128,
+    self, aead_open, aead_seal, ct_eq, derive_pq_session_keys, derive_session_keys, mac_connect,
+    mac_connect_pq, mac_serve, mac_serve_pq, pq_transcript_hash, stream_bind_token, Nonce128,
 };
 use crate::error::{AppError, Result};
+use crate::framing::{AeadFrameReader, AeadFrameWriter};
 use crate::protocol::{
-    decode_msg, Inbound, Msg1, Msg2, Msg3, PeerPayload, PROTOCOL_VERSION,
+    alpn, decode_msg, Inbound, Msg1, Msg1Pq, Msg2, Msg2Pq, Msg3, Msg3Pq, PeerPayload,
+    PROTOCOL_VERSION, PROTOCOL_VERSION_V2,
 };
 use crate::signaling::{ReceivedMsg, Signaling, SignalingFactory};
 use crate::transport;
-use iroh::endpoint::{RecvStream, SendStream};
+use ml_kem::kem::{Decapsulate, Encapsulate, Kem, TryKeyInit};
+use ml_kem::ml_kem_768::{Ciphertext, EncapsulationKey};
+use ml_kem::{KeyExport, MlKem768};
 use spake2::{Ed25519Group, Identity, Password, Spake2};
 use std::collections::HashSet;
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
-use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 /// SPAKE2 identity strings binding the exchange to this protocol
 /// (`idA` = connect side, `idB` = serve side).
@@ -53,6 +57,9 @@ pub struct ServeOpts {
     pub keep_alive: bool,
     pub json: bool,
     pub require_consent: bool,
+    /// Protocol v2: ML-KEM-768 + ≥128-bit PSK, strict PQ TLS, app-layer
+    /// AEAD over QUIC, PQ-pinned SSH KEX/cipher. Fails closed.
+    pub pqc_only: bool,
     /// Test/embedding hook: serve an externally chosen code instead of
     /// generating one (production always passes `None`).
     pub fixed_code: Option<PakeCode>,
@@ -64,6 +71,22 @@ pub struct ServeOpts {
 }
 
 pub async fn serve(opts: &ServeOpts, factory: &dyn SignalingFactory) -> Result<()> {
+    // Validate the v2 code policy before any backend probe, signaling
+    // connection or endpoint bind: a usage error must not touch the network.
+    if opts.pqc_only {
+        match &opts.fixed_code {
+            Some(fixed) => fixed.require_pq()?,
+            None => {
+                if opts.words < PQC_MIN_WORDS {
+                    return Err(AppError::Usage(format!(
+                        "post-quantum mode needs at least {PQC_MIN_WORDS} EFF words (got {}); \
+                         pass --no-pqc for a shorter code that is NOT post-quantum safe",
+                        opts.words
+                    )));
+                }
+            }
+        }
+    }
     // Auto mode re-resolves per session so --keep-alive can pick up an
     // sshd that started (or stopped) between sessions.
     loop {
@@ -87,9 +110,7 @@ async fn serve_once(
     // Builtin backend: ephemeral in-memory host key, advertised (fingerprint
     // + public line) inside the encrypted Msg3 envelope.
     let builtin_host_key = match backend {
-        Backend::Builtin => Some(
-            crate::builtin::generate_host_key().map_err(AppError::Runtime)?,
-        ),
+        Backend::Builtin => Some(crate::builtin::generate_host_key().map_err(AppError::Runtime)?),
         Backend::System(_) => None,
     };
 
@@ -98,27 +119,63 @@ async fn serve_once(
         Some(fixed) => fixed.clone(),
         None => PakeCode::generate(opts.words)?,
     };
+    // Protocol v2 derives its PSK from the code itself: a short code would
+    // be a guessable password, so refuse anything below 128 bits.
+    if opts.pqc_only {
+        code.require_pq()?;
+    }
     let mut sig = factory.make(code.slot);
     sig.wait_ready(SIGNALING_READY).await?;
 
     // 2. ephemeral iroh endpoint (throwaway key per session)
-    let ep = transport::make_endpoint(opts.no_relay, opts.iroh_relay.as_deref()).await?;
+    let ep =
+        transport::make_endpoint(opts.no_relay, opts.iroh_relay.as_deref(), opts.pqc_only).await?;
     let my_addr = transport::endpoint_addr(&ep).await?;
 
-    // 3. SPAKE2 (serve plays side B): publish Msg1 with our blinded point.
-    let (spake_b, x_star) = Spake2::<Ed25519Group>::start_b(
-        &Password::new(code.password()),
-        &Identity::new(ID_A),
-        &Identity::new(ID_B),
-    );
+    // 3. Publish Msg1. v1: SPAKE2 (serve plays side B). v2: an ML-KEM-768
+    //    encapsulation key; the PSK from the high-entropy code authenticates
+    //    the exchange.
     let serve_nonce: Nonce128 = rand::random();
-    let msg1 = Msg1 {
-        v: PROTOCOL_VERSION,
-        role: "serve".into(),
-        serve_nonce: hex::encode(serve_nonce),
-        x_star: hex::encode(&x_star),
+    enum HostHandshake {
+        V1 {
+            spake: Spake2<Ed25519Group>,
+            x_star: Vec<u8>,
+        },
+        V2 {
+            dk: ml_kem::ml_kem_768::DecapsulationKey,
+            ek: Vec<u8>,
+        },
+    }
+    let handshake = if opts.pqc_only {
+        let (dk, ek) = MlKem768::generate_keypair();
+        let ek_bytes = ek.to_bytes().as_slice().to_vec();
+        let msg1 = Msg1Pq {
+            v: PROTOCOL_VERSION_V2,
+            role: "serve".into(),
+            serve_nonce: hex::encode(serve_nonce),
+            ek: hex::encode(&ek_bytes),
+        };
+        sig.publish(&serde_json::to_string(&msg1)?).await?;
+        HostHandshake::V2 { dk, ek: ek_bytes }
+    } else {
+        let (spake_b, x_star) = Spake2::<Ed25519Group>::start_b(
+            &Password::new(code.password()),
+            &Identity::new(ID_A),
+            &Identity::new(ID_B),
+        );
+        let x_star = AsRef::<[u8]>::as_ref(&x_star).to_vec();
+        let msg1 = Msg1 {
+            v: PROTOCOL_VERSION,
+            role: "serve".into(),
+            serve_nonce: hex::encode(serve_nonce),
+            x_star: hex::encode(&x_star),
+        };
+        sig.publish(&serde_json::to_string(&msg1)?).await?;
+        HostHandshake::V1 {
+            spake: spake_b,
+            x_star,
+        }
     };
-    sig.publish(&serde_json::to_string(&msg1)?).await?;
 
     let username = current_username();
     let backend_name = match backend {
@@ -142,7 +199,13 @@ async fn serve_once(
     emit_event(opts, ready_event);
 
     // 4. wait for a single Msg2 candidate (spec: hard single-attempt).
-    let msg2 = loop {
+    //    Only the message family matching our mode is accepted; the other
+    //    protocol version is ignored, never downgraded to.
+    enum Offer {
+        V1(Msg2),
+        V2(Msg2Pq),
+    }
+    let offer = loop {
         let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
             return Err(AppError::Signaling(format!(
                 "TTL of {}s expired before a helper connected",
@@ -156,11 +219,10 @@ async fn serve_once(
                     opts.ttl.as_secs()
                 )))
             }
-            Ok(None) => {
-                return Err(AppError::Signaling("lost all signaling relays".into()))
-            }
+            Ok(None) => return Err(AppError::Signaling("lost all signaling relays".into())),
             Ok(Some(ReceivedMsg { content, .. })) => match decode_msg(&content) {
-                Ok(Inbound::M2(m2)) => break m2,
+                Ok(Inbound::M2(m2)) if !opts.pqc_only => break Offer::V1(m2),
+                Ok(Inbound::M2Pq(m2)) if opts.pqc_only => break Offer::V2(m2),
                 // Our own Msg1 echoes and unrelated events are ignored.
                 Ok(_) => continue,
                 Err(_) => continue,
@@ -172,15 +234,53 @@ async fn serve_once(
     // Malformed fields still consume the single attempt — the room is
     // single-shot by design, so attacker junk cannot probe-and-retry.
     let fail_attempt = |what: &str| {
-        AppError::Auth(format!("Msg2 candidate consumed the single attempt: malformed {what}"))
+        AppError::Auth(format!(
+            "Msg2 candidate consumed the single attempt: malformed {what}"
+        ))
     };
-    let connect_nonce = msg2.nonce_bytes().map_err(|_| fail_attempt("connect_nonce"))?;
-    let y_star = msg2.y_star_bytes().map_err(|_| fail_attempt("y_star"))?;
-    let offered_mac_connect =
-        msg2.mac_connect_bytes().map_err(|_| fail_attempt("mac_connect"))?;
-    let shared = spake_b.finish(&y_star)?;
-    let keys = derive_session_keys(&shared, &serve_nonce, &connect_nonce, &x_star, &y_star);
-    let expected = mac_connect(&keys, &serve_nonce, &x_star, &connect_nonce, &y_star);
+    let (keys, expected, offered_mac_connect, enc_addr_connect) = match (handshake, offer) {
+        (HostHandshake::V1 { spake, x_star }, Offer::V1(m2)) => {
+            let connect_nonce = m2
+                .nonce_bytes()
+                .map_err(|_| fail_attempt("connect_nonce"))?;
+            let y_star = m2.y_star_bytes().map_err(|_| fail_attempt("y_star"))?;
+            let offered = m2
+                .mac_connect_bytes()
+                .map_err(|_| fail_attempt("mac_connect"))?;
+            let shared = spake.finish(&y_star)?;
+            let keys = derive_session_keys(&shared, &serve_nonce, &connect_nonce, &x_star, &y_star);
+            let expected = mac_connect(&keys, &serve_nonce, &x_star, &connect_nonce, &y_star);
+            let enc = m2
+                .enc_addr_connect_bytes()
+                .map_err(|_| fail_attempt("enc_addr_connect"))?;
+            (keys, expected, offered, enc)
+        }
+        (HostHandshake::V2 { dk, ek }, Offer::V2(m2)) => {
+            let connect_nonce = m2
+                .nonce_bytes()
+                .map_err(|_| fail_attempt("connect_nonce"))?;
+            let ct_bytes = m2.ct_bytes().map_err(|_| fail_attempt("ct"))?;
+            let offered = m2
+                .mac_connect_bytes()
+                .map_err(|_| fail_attempt("mac_connect"))?;
+            let ct = Ciphertext::try_from(ct_bytes.as_slice()).map_err(|_| fail_attempt("ct"))?;
+            let mlkem_shared = dk.decapsulate(&ct);
+            let transcript = pq_transcript_hash(&serve_nonce, &ek, &connect_nonce, &ct_bytes);
+            let keys = derive_pq_session_keys(
+                mlkem_shared.as_slice(),
+                &code.password(),
+                &serve_nonce,
+                &connect_nonce,
+                &transcript,
+            );
+            let expected = mac_connect_pq(&keys, &transcript);
+            let enc = m2
+                .enc_addr_connect_bytes()
+                .map_err(|_| fail_attempt("enc_addr_connect"))?;
+            (keys, expected, offered, enc)
+        }
+        _ => unreachable!("message family is filtered by the receive loop"),
+    };
     if !ct_eq(&expected, &offered_mac_connect) {
         // Hard bailout: wrong code or active MITM guess. Never retry.
         return Err(AppError::Auth(
@@ -188,13 +288,9 @@ async fn serve_once(
                 .into(),
         ));
     }
-    let peer: PeerPayload = serde_json::from_slice(&aead_open(
-        &keys.k_sig_aead,
-        &msg2
-            .enc_addr_connect_bytes()
-            .map_err(|_| fail_attempt("enc_addr_connect"))?,
-    )?)
-    .map_err(|e| AppError::Auth(format!("peer payload undecodable: {e}")))?;
+    let peer: PeerPayload =
+        serde_json::from_slice(&aead_open(&keys.k_sig_aead, &enc_addr_connect)?)
+            .map_err(|e| AppError::Auth(format!("peer payload undecodable: {e}")))?;
 
     emit_event(
         opts,
@@ -241,16 +337,23 @@ async fn serve_once(
         host_key_fp: host_key_fp.clone(),
         host_pubkey,
     };
-    let msg3 = Msg3 {
-        v: PROTOCOL_VERSION,
-        role: "serve".into(),
-        mac_serve: hex::encode(mac_serve(&keys, &expected)),
-        enc_payload_serve: hex::encode(aead_seal(
-            &keys.k_sig_aead,
-            &serde_json::to_vec(&my_payload)?,
-        )),
+    let payload_sealed = aead_seal(&keys.k_sig_aead, &serde_json::to_vec(&my_payload)?);
+    let msg3_json = if opts.pqc_only {
+        serde_json::to_string(&Msg3Pq {
+            v: PROTOCOL_VERSION_V2,
+            role: "serve".into(),
+            mac_serve: hex::encode(mac_serve_pq(&keys, &expected)),
+            enc_payload_serve: hex::encode(payload_sealed),
+        })?
+    } else {
+        serde_json::to_string(&Msg3 {
+            v: PROTOCOL_VERSION,
+            role: "serve".into(),
+            mac_serve: hex::encode(mac_serve(&keys, &expected)),
+            enc_payload_serve: hex::encode(payload_sealed),
+        })?
     };
-    sig.publish(&serde_json::to_string(&msg3)?).await?;
+    sig.publish(&msg3_json).await?;
     sig.close();
 
     // 8. accept the P2P QUIC connection and verify the stream-binding token.
@@ -280,13 +383,25 @@ async fn serve_once(
         ))
     })??;
 
-    let (quic_send, mut quic_recv) = conn
+    let (quic_send, quic_recv) = conn
         .accept_bi()
         .await
         .map_err(|e| AppError::Traversal(format!("accept_bi: {e}")))?;
 
+    // Protocol v2 adds an independent AEAD layer over the QUIC stream, so a
+    // forged QUIC node identity cannot expose or modify SSH bytes. The bind
+    // token is the first authenticated frame in that mode.
+    let (mut reader, writer): (BoxedReader, BoxedWriter) = if opts.pqc_only {
+        (
+            Box::new(AeadFrameReader::new(quic_recv, keys.k_app_c2s)),
+            Box::new(AeadFrameWriter::new(quic_send, keys.k_app_s2c)),
+        )
+    } else {
+        (Box::new(quic_recv), Box::new(quic_send))
+    };
+
     let mut bind = [0u8; 32];
-    quic_recv
+    reader
         .read_exact(&mut bind)
         .await
         .map_err(|e| AppError::Auth(format!("stream closed before bind token: {e}")))?;
@@ -314,13 +429,13 @@ async fn serve_once(
                 .await
                 .map_err(|e| AppError::Backend(format!("local sshd {target} refused: {e}")))?;
             tcp.set_nodelay(true).ok();
-            bridge_bidir(quic_recv, quic_send, Box::new(tcp)).await
+            bridge_bidir(reader, writer, Box::new(tcp)).await
         }
         Backend::Builtin => {
-            let host_key = builtin_host_key
-                .expect("builtin host key was generated at session start");
-            let joined = tokio::io::join(quic_recv, quic_send);
-            crate::builtin::run(joined, &username, host_key).await
+            let host_key =
+                builtin_host_key.expect("builtin host key was generated at session start");
+            let joined = tokio::io::join(reader, writer);
+            crate::builtin::run(joined, &username, host_key, opts.pqc_only).await
         }
     };
 
@@ -358,14 +473,9 @@ pub enum SessionEvent {
         peer_backend: String,
     },
     /// The authenticated P2P SSH session is up.
-    Connected {
-        peer_user: String,
-        direct: bool,
-    },
+    Connected { peer_user: String, direct: bool },
     /// The session ended.
-    Disconnected {
-        duration_secs: u64,
-    },
+    Disconnected { duration_secs: u64 },
     /// `--keep-alive`: rotating to a fresh slot and code.
     Rotating,
 }
@@ -422,10 +532,7 @@ impl SessionEvent {
                 obj.insert("duration_secs".into(), (*duration_secs).into());
             }
             SessionEvent::Rotating => {
-                obj.insert(
-                    "note".into(),
-                    "generating a fresh slot and code".into(),
-                );
+                obj.insert("note".into(), "generating a fresh slot and code".into());
             }
         }
         obj.into()
@@ -445,7 +552,9 @@ impl SessionEvent {
                  user: {user}   backend: {backend}\n    expires in {expires_in}s\n\
                  waiting for incoming connection..."
             ),
-            SessionEvent::Connecting { peer_user, peer_os, .. } => {
+            SessionEvent::Connecting {
+                peer_user, peer_os, ..
+            } => {
                 format!("authenticated helper: {peer_user} ({peer_os})")
             }
             SessionEvent::Connected { peer_user, .. } => {
@@ -498,6 +607,8 @@ pub struct ConnectOpts {
     pub code: String,
     pub no_relay: bool,
     pub iroh_relay: Option<String>,
+    /// Must match the host's mode; `--pqc-only` requires a ≥10-word code.
+    pub pqc_only: bool,
     pub ssh_bin: String,
     pub local_port: u16,
     pub strict_host_key: StrictHostKey,
@@ -520,27 +631,28 @@ pub enum StrictHostKey {
 
 pub async fn connect(opts: &ConnectOpts, factory: &dyn SignalingFactory) -> Result<()> {
     let code = PakeCode::parse(&opts.code)?;
+    if opts.pqc_only {
+        code.require_pq()?;
+    }
     let mut sig = factory.make(code.slot);
     sig.wait_ready(SIGNALING_READY).await?;
 
     // Ephemeral iroh endpoint (throwaway key per session).
-    let ep = transport::make_endpoint(opts.no_relay, opts.iroh_relay.as_deref()).await?;
+    let ep =
+        transport::make_endpoint(opts.no_relay, opts.iroh_relay.as_deref(), opts.pqc_only).await?;
     let my_addr = transport::endpoint_addr(&ep).await?;
 
-    eprintln!(
-        "pake-ssh: waiting for a host advertising code {}...",
-        code
-    );
+    eprintln!("pake-ssh: waiting for a host advertising code {}...", code);
 
     // 1. Collect Msg1 candidates (freshest first). Msg1s from dead sessions
     //    in the same 10-minute bucket can still be on the relays; we try the
     //    newest first and fall through on timeouts — but a MAC mismatch is a
     //    hard, final bailout per spec.
-    let candidates = collect_msg1(&mut sig, MSG1_WAIT).await?;
+    let candidates = collect_msg1(&mut sig, MSG1_WAIT, opts.pqc_only).await?;
 
     let mut last_timeout: Option<AppError> = None;
     for m1 in candidates.iter().take(MAX_ATTEMPTS) {
-        match dial(&code, &ep, my_addr.clone(), &mut sig, m1).await {
+        match dial(&code, &ep, my_addr.clone(), &mut sig, m1, opts.pqc_only).await {
             Ok((conn, keys, peer)) => {
                 // Signaling is done: close all public relay websockets now.
                 sig.close();
@@ -557,13 +669,23 @@ pub async fn connect(opts: &ConnectOpts, factory: &dyn SignalingFactory) -> Resu
         }
     }
     ep.close().await;
-    Err(last_timeout.unwrap_or_else(|| {
-        AppError::Signaling("no host answered for this code".into())
-    }))
+    Err(last_timeout
+        .unwrap_or_else(|| AppError::Signaling("no host answered for this code".into())))
+}
+
+/// A Msg1 candidate in either protocol family. Only the family matching the
+/// local mode is ever collected, so a v2 client never talks to a v1 host.
+pub enum Msg1Candidate {
+    V1(Msg1),
+    V2(Msg1Pq),
 }
 
 /// Gather Msg1 candidates, freshest first, deduplicated by serve nonce.
-async fn collect_msg1(sig: &mut Box<dyn Signaling>, wait: Duration) -> Result<Vec<Msg1>> {
+async fn collect_msg1(
+    sig: &mut Box<dyn Signaling>,
+    wait: Duration,
+    pqc_only: bool,
+) -> Result<Vec<Msg1Candidate>> {
     let deadline = Instant::now() + wait;
     let mut first_seen: Option<Instant> = None;
     let mut out: Vec<Candidate> = Vec::new();
@@ -588,14 +710,28 @@ async fn collect_msg1(sig: &mut Box<dyn Signaling>, wait: Duration) -> Result<Ve
         // Short poll so the grace period is honored promptly.
         let poll = remaining.min(MSG1_COLLECT_GRACE);
         match tokio::time::timeout(poll, sig.recv()).await {
-            Ok(Some(ReceivedMsg { content, created_at })) => match decode_msg(&content) {
-                Ok(Inbound::M1(m1)) => {
+            Ok(Some(ReceivedMsg {
+                content,
+                created_at,
+            })) => match decode_msg(&content) {
+                Ok(Inbound::M1(m1)) if !pqc_only => {
                     if first_seen.is_none() {
                         first_seen = Some(Instant::now());
                     }
                     if seen_nonces.insert(m1.serve_nonce.clone()) {
                         out.push(Candidate {
-                            msg: m1,
+                            msg: Msg1Candidate::V1(m1),
+                            candidate_created_at: created_at,
+                        });
+                    }
+                }
+                Ok(Inbound::M1Pq(m1)) if pqc_only => {
+                    if first_seen.is_none() {
+                        first_seen = Some(Instant::now());
+                    }
+                    if seen_nonces.insert(m1.serve_nonce.clone()) {
+                        out.push(Candidate {
+                            msg: Msg1Candidate::V2(m1),
                             candidate_created_at: created_at,
                         });
                     }
@@ -620,48 +756,25 @@ async fn collect_msg1(sig: &mut Box<dyn Signaling>, wait: Duration) -> Result<Ve
 
 /// A Msg1 candidate with its relay timestamp.
 struct Candidate {
-    msg: Msg1,
+    msg: Msg1Candidate,
     candidate_created_at: u64,
 }
 
-/// Perform the SPAKE2 + Msg2/Msg3 exchange for one Msg1 candidate and dial
-/// the resulting iroh endpoint.
+/// Perform the v1 SPAKE2 or v2 ML-KEM + PSK exchange for one Msg1 candidate
+/// and dial the resulting iroh endpoint.
 async fn dial(
     code: &PakeCode,
     ep: &iroh::Endpoint,
     my_addr: iroh::EndpointAddr,
     sig: &mut Box<dyn Signaling>,
-    m1: &Msg1,
+    candidate: &Msg1Candidate,
+    pqc_only: bool,
 ) -> Result<(iroh::endpoint::Connection, crypto::SessionKeys, PeerPayload)> {
     // Lock onto this single serve_nonce (spec §5.3 step 2). Malformed fields
     // make this a bad candidate (relay junk), not an auth failure.
-    let bad_candidate = |what: &str| {
-        AppError::Signaling(format!("bad Msg1 candidate: malformed {what}"))
-    };
-    let serve_nonce = m1
-        .nonce_bytes()
-        .map_err(|_| bad_candidate("serve_nonce"))?;
-    let x_star = m1.x_star_bytes().map_err(|_| bad_candidate("x_star"))?;
-
-    // connect plays SPAKE2 side A; its outbound message is Y*.
-    let (spake_a, y_star) = Spake2::<Ed25519Group>::start_a(
-        &Password::new(code.password()),
-        &Identity::new(ID_A),
-        &Identity::new(ID_B),
-    );
+    let bad_candidate =
+        |what: &str| AppError::Signaling(format!("bad Msg1 candidate: malformed {what}"));
     let connect_nonce: Nonce128 = rand::random();
-
-    // Shared secret and session keys. A structurally invalid blinded point
-    // makes this a *bad candidate* (junk a hostile relay may have flooded
-    // the room with), not a failed key confirmation: the single-attempt
-    // bailout per spec §5.3 belongs to MAC mismatches, so we skip to the
-    // next candidate instead of hard-bailing.
-    let shared = spake_a
-        .finish(&x_star)
-        .map_err(|e| AppError::Signaling(format!("bad Msg1 candidate: {e}")))?;
-    let keys = derive_session_keys(&shared, &serve_nonce, &connect_nonce, &x_star, &y_star);
-    let mac_connect_v = mac_connect(&keys, &serve_nonce, &x_star, &connect_nonce, &y_star);
-
     let my_payload = PeerPayload {
         endpoint_addr: my_addr,
         username: current_username(),
@@ -670,26 +783,82 @@ async fn dial(
         host_key_fp: None,
         host_pubkey: None,
     };
-    let msg2 = Msg2 {
-        v: PROTOCOL_VERSION,
-        role: "connect".into(),
-        connect_nonce: hex::encode(connect_nonce),
-        y_star: hex::encode(&y_star),
-        mac_connect: hex::encode(mac_connect_v),
-        enc_addr_connect: hex::encode(aead_seal(
-            &keys.k_sig_aead,
-            &serde_json::to_vec(&my_payload)?,
-        )),
+
+    let (keys, mac_connect_v, offer_json) = match candidate {
+        Msg1Candidate::V1(m1) => {
+            let serve_nonce = m1.nonce_bytes().map_err(|_| bad_candidate("serve_nonce"))?;
+            let x_star = m1.x_star_bytes().map_err(|_| bad_candidate("x_star"))?;
+
+            // connect plays SPAKE2 side A; its outbound message is Y*.
+            let (spake_a, y_star) = Spake2::<Ed25519Group>::start_a(
+                &Password::new(code.password()),
+                &Identity::new(ID_A),
+                &Identity::new(ID_B),
+            );
+            let y_star = AsRef::<[u8]>::as_ref(&y_star).to_vec();
+
+            // Shared secret and session keys. A structurally invalid blinded
+            // point makes this a *bad candidate* (junk a hostile relay may
+            // have flooded the room with), not a failed key confirmation:
+            // the single-attempt bailout per spec §5.3 belongs to MAC
+            // mismatches, so we skip to the next candidate instead.
+            let shared = spake_a
+                .finish(&x_star)
+                .map_err(|e| AppError::Signaling(format!("bad Msg1 candidate: {e}")))?;
+            let keys = derive_session_keys(&shared, &serve_nonce, &connect_nonce, &x_star, &y_star);
+            let mac_c = mac_connect(&keys, &serve_nonce, &x_star, &connect_nonce, &y_star);
+            let enc_addr = aead_seal(&keys.k_sig_aead, &serde_json::to_vec(&my_payload)?);
+            let offer = Msg2 {
+                v: PROTOCOL_VERSION,
+                role: "connect".into(),
+                connect_nonce: hex::encode(connect_nonce),
+                y_star: hex::encode(&y_star),
+                mac_connect: hex::encode(mac_c),
+                enc_addr_connect: hex::encode(enc_addr),
+            };
+            (keys, mac_c, serde_json::to_string(&offer)?)
+        }
+        Msg1Candidate::V2(m1) => {
+            let serve_nonce = m1.nonce_bytes().map_err(|_| bad_candidate("serve_nonce"))?;
+            let ek_bytes = m1.ek_bytes().map_err(|_| bad_candidate("ek"))?;
+            let ek =
+                EncapsulationKey::new_from_slice(&ek_bytes).map_err(|_| bad_candidate("ek"))?;
+            let (ct, mlkem_shared) = ek.encapsulate();
+            let ct_bytes = ct.as_slice().to_vec();
+            let transcript = pq_transcript_hash(&serve_nonce, &ek_bytes, &connect_nonce, &ct_bytes);
+            let keys = derive_pq_session_keys(
+                mlkem_shared.as_slice(),
+                &code.password(),
+                &serve_nonce,
+                &connect_nonce,
+                &transcript,
+            );
+            let mac_c = mac_connect_pq(&keys, &transcript);
+            let enc_addr = aead_seal(&keys.k_sig_aead, &serde_json::to_vec(&my_payload)?);
+            let offer = Msg2Pq {
+                v: PROTOCOL_VERSION_V2,
+                role: "connect".into(),
+                connect_nonce: hex::encode(connect_nonce),
+                ct: hex::encode(&ct_bytes),
+                mac_connect: hex::encode(mac_c),
+                enc_addr_connect: hex::encode(enc_addr),
+            };
+            (keys, mac_c, serde_json::to_string(&offer)?)
+        }
     };
-    sig.publish(&serde_json::to_string(&msg2)?).await?;
+    sig.publish(&offer_json).await?;
 
     // Wait for Msg3 from the serve peer (ignore unrelated traffic).
     // Verification happens inside the loop: a Msg3 with malformed fields is
     // skipped (relay junk), while a *parseable* Msg3 with a wrong MAC is
     // the hard single-attempt bailout from spec §5.3.
     let deadline = Instant::now() + MSG3_WAIT;
-    let expected_serve_mac = mac_serve(&keys, &mac_connect_v);
-    let msg3 = loop {
+    let expected_serve_mac = if pqc_only {
+        mac_serve_pq(&keys, &mac_connect_v)
+    } else {
+        mac_serve(&keys, &mac_connect_v)
+    };
+    let enc_payload_serve = loop {
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
             return Err(AppError::Signaling(
@@ -698,21 +867,22 @@ async fn dial(
                     .into(),
             ));
         }
-        match tokio::time::timeout(remaining, sig.recv()).await {
+        let (offered_mac, enc_payload) = match tokio::time::timeout(remaining, sig.recv()).await {
             Ok(Some(ReceivedMsg { content, .. })) => match decode_msg(&content) {
-                Ok(Inbound::M3(m3)) => {
+                Ok(Inbound::M3(m3)) if !pqc_only => {
                     // Malformed fields = junk; keep waiting.
-                    let Ok(offered_mac) = m3.mac_serve_bytes() else {
+                    let (Ok(mac), Ok(enc)) = (m3.mac_serve_bytes(), m3.enc_payload_serve_bytes())
+                    else {
                         continue;
                     };
-                    if !ct_eq(&expected_serve_mac, &offered_mac) {
-                        return Err(AppError::Auth(
-                            "key confirmation from the host failed — wrong code or a relay \
-                             attacker (single-attempt bailout)"
-                                .into(),
-                        ));
-                    }
-                    break m3;
+                    (mac, enc)
+                }
+                Ok(Inbound::M3Pq(m3)) if pqc_only => {
+                    let (Ok(mac), Ok(enc)) = (m3.mac_serve_bytes(), m3.enc_payload_serve_bytes())
+                    else {
+                        continue;
+                    };
+                    (mac, enc)
                 }
                 Ok(_) => continue,
                 Err(_) => continue,
@@ -729,15 +899,21 @@ async fn dial(
                         .into(),
                 ))
             }
+        };
+        if !ct_eq(&expected_serve_mac, &offered_mac) {
+            return Err(AppError::Auth(
+                "key confirmation from the host failed — wrong code or a relay \
+                 attacker (single-attempt bailout)"
+                    .into(),
+            ));
         }
+        break enc_payload;
     };
     // MAC verified above; a payload that still fails to parse is a protocol
     // violation by the authenticated peer.
-    let peer: PeerPayload = serde_json::from_slice(&aead_open(
-        &keys.k_sig_aead,
-        &msg3.enc_payload_serve_bytes()?,
-    )?)
-    .map_err(|e| AppError::Auth(format!("host payload undecodable: {e}")))?;
+    let peer: PeerPayload =
+        serde_json::from_slice(&aead_open(&keys.k_sig_aead, &enc_payload_serve)?)
+            .map_err(|e| AppError::Auth(format!("host payload undecodable: {e}")))?;
 
     eprintln!(
         "pake-ssh: peer is {}@{} (backend: {})",
@@ -749,7 +925,7 @@ async fn dial(
 
     // Dial the iroh endpoint over QUIC (hole punch + relay fallback).
     let conn = ep
-        .connect(peer.endpoint_addr.clone(), crate::protocol::ALPN)
+        .connect(peer.endpoint_addr.clone(), alpn(pqc_only))
         .await
         .map_err(|e| AppError::Traversal(format!("connecting to host: {e}")))?;
 
@@ -766,12 +942,22 @@ async fn client_session(
     keys: crypto::SessionKeys,
     peer: PeerPayload,
 ) -> Result<()> {
-    let (mut quic_send, quic_recv) = conn
+    let (quic_send, quic_recv) = conn
         .open_bi()
         .await
         .map_err(|e| AppError::Traversal(format!("open_bi: {e}")))?;
+    // Protocol v2 adds its own AEAD layer over the QUIC stream; the bind
+    // token is the first authenticated frame. v1 keeps the raw stream.
+    let (reader, mut writer): (BoxedReader, BoxedWriter) = if opts.pqc_only {
+        (
+            Box::new(AeadFrameReader::new(quic_recv, keys.k_app_s2c)),
+            Box::new(AeadFrameWriter::new(quic_send, keys.k_app_c2s)),
+        )
+    } else {
+        (Box::new(quic_recv), Box::new(quic_send))
+    };
     // First 32 bytes must be the PAKE stream-binding token (spec §6.1).
-    quic_send
+    writer
         .write_all(&stream_bind_token(&keys.k_quic_psk))
         .await
         .map_err(|e| AppError::Traversal(format!("sending bind token: {e}")))?;
@@ -779,57 +965,57 @@ async fn client_session(
     let user = opts.user.clone().unwrap_or_else(|| peer.username.clone());
 
     // Build the local ingress plus the ssh arguments that point ssh at it.
-    let (ingress, mut ssh_extra, ssh_dest): (Ingress, Vec<String>, String) =
-        if opts.local_port != 0 {
-            let listener = tokio::net::TcpListener::bind(("127.0.0.1", opts.local_port))
-                .await
-                .map_err(|e| AppError::Runtime(format!("binding local port: {e}")))?;
-            let port = listener
-                .local_addr()
-                .map_err(|e| AppError::Runtime(e.to_string()))?
-                .port();
+    let (ingress, mut ssh_extra, ssh_dest): (Ingress, Vec<String>, String) = if opts.local_port != 0
+    {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", opts.local_port))
+            .await
+            .map_err(|e| AppError::Runtime(format!("binding local port: {e}")))?;
+        let port = listener
+            .local_addr()
+            .map_err(|e| AppError::Runtime(e.to_string()))?
+            .port();
+        (
+            Ingress::Tcp(listener),
+            vec!["-p".into(), port.to_string()],
+            format!("{user}@127.0.0.1"),
+        )
+    } else {
+        #[cfg(unix)]
+        {
+            let path = std::env::temp_dir().join(format!(
+                "pake-ssh-{}.sock",
+                hex::encode::<[u8; 8]>(rand::random())
+            ));
+            let listener = tokio::net::UnixListener::bind(&path)
+                .map_err(|e| AppError::Runtime(format!("binding IPC socket: {e}")))?;
+            let proxy = format!(
+                "{} proxy --unix {}",
+                // Allow an explicit override (tests point this at the
+                // real CLI binary since current_exe() is the harness).
+                std::env::var("PAKE_SSH_PROXY_BIN")
+                    .ok()
+                    .or_else(|| {
+                        std::env::current_exe()
+                            .ok()
+                            .map(|p| p.to_string_lossy().into_owned())
+                    })
+                    .unwrap_or_else(|| "pake-ssh".into()),
+                shell_quote(&path.to_string_lossy())
+            );
             (
-                Ingress::Tcp(listener),
-                vec!["-p".into(), port.to_string()],
-                format!("{user}@127.0.0.1"),
+                Ingress::Unix { listener, path },
+                vec!["-o".into(), format!("ProxyCommand={proxy}")],
+                format!("{user}@pake-ssh-session"),
             )
-        } else {
-            #[cfg(unix)]
-            {
-                let path = std::env::temp_dir().join(format!(
-                    "pake-ssh-{}.sock",
-                    hex::encode::<[u8; 8]>(rand::random())
-                ));
-                let listener = tokio::net::UnixListener::bind(&path)
-                    .map_err(|e| AppError::Runtime(format!("binding IPC socket: {e}")))?;
-                let proxy = format!(
-                    "{} proxy --unix {}",
-                    // Allow an explicit override (tests point this at the
-                    // real CLI binary since current_exe() is the harness).
-                    std::env::var("PAKE_SSH_PROXY_BIN")
-                        .ok()
-                        .or_else(|| {
-                            std::env::current_exe()
-                                .ok()
-                                .map(|p| p.to_string_lossy().into_owned())
-                        })
-                        .unwrap_or_else(|| "pake-ssh".into()),
-                    shell_quote(&path.to_string_lossy())
-                );
-                (
-                    Ingress::Unix { listener, path },
-                    vec!["-o".into(), format!("ProxyCommand={proxy}")],
-                    format!("{user}@pake-ssh-session"),
-                )
-            }
-            #[cfg(not(unix))]
-            {
-                return Err(AppError::Runtime(
-                    "ProxyCommand IPC mode requires Unix sockets; pass --local-port on this platform"
-                        .into(),
-                ));
-            }
-        };
+        }
+        #[cfg(not(unix))]
+        {
+            return Err(AppError::Runtime(
+                "ProxyCommand IPC mode requires Unix sockets; pass --local-port on this platform"
+                    .into(),
+            ));
+        }
+    };
 
     // Optional: pin the inner SSH layer to the PAKE-exchanged host key. The
     // builtin backend advertises its ephemeral public key inside the
@@ -860,6 +1046,19 @@ async fn client_session(
 
     // Spawn ssh attached to the ingress.
     let mut cmd = tokio::process::Command::new(&opts.ssh_bin);
+    if opts.pqc_only {
+        // Inner SSH must not downgrade to a classical key exchange or a
+        // 128-bit cipher. Command-line options come first, so they win over
+        // any later user-supplied `-o` values (OpenSSH keeps the first).
+        require_pq_ssh(&opts.ssh_bin)?;
+        for pinned in [
+            "KexAlgorithms=mlkem768x25519-sha256",
+            "Ciphers=chacha20-poly1305@openssh.com",
+            "MACs=hmac-sha2-256-etm@openssh.com,hmac-sha2-512-etm@openssh.com",
+        ] {
+            cmd.arg("-o").arg(pinned);
+        }
+    }
     if let Some(kh) = &pinned_known_hosts {
         // Real verification against the PAKE-exchanged key.
         cmd.arg("-o")
@@ -928,7 +1127,7 @@ async fn client_session(
     .await
     .map_err(|_| AppError::Runtime("ssh did not attach to the ingress in time".into()))??;
 
-    let bridge = tokio::spawn(bridge_bidir(quic_recv, quic_send, local));
+    let bridge = tokio::spawn(bridge_bidir(reader, writer, local));
 
     // The session lives and dies with the ssh child process.
     let status = child
@@ -952,7 +1151,9 @@ async fn client_session(
 
 /// Best-effort POSIX shell quoting for the ProxyCommand argument.
 fn shell_quote(s: &str) -> String {
-    if s.chars().all(|c| c.is_ascii_alphanumeric() || "-_./:=,@%+".contains(c)) {
+    if s.chars()
+        .all(|c| c.is_ascii_alphanumeric() || "-_./:=,@%+".contains(c))
+    {
         s.to_string()
     } else {
         format!("'{}'", s.replace('\'', "'\\''"))
@@ -975,14 +1176,18 @@ enum Ingress {
 /// Bidirectional byte pipe between a QUIC stream pair and a local I/O
 /// object. Ends when either side reaches EOF (SSH-style half-close on the
 /// local→QUIC direction via `finish()`).
-async fn bridge_bidir(mut quic_recv: RecvStream, quic_send: SendStream, io: BoxedIo) -> Result<()> {
+async fn bridge_bidir<R, W>(mut quic_recv: R, quic_send: W, io: BoxedIo) -> Result<()>
+where
+    R: AsyncRead + Unpin + Send + 'static,
+    W: AsyncWrite + Unpin + Send + 'static,
+{
     let (io_r, mut io_w) = tokio::io::split(io);
     let upstream = tokio::spawn(async move {
         let mut quic_send = quic_send;
         let mut io_r = io_r;
         let res = tokio::io::copy(&mut io_r, &mut quic_send).await;
         // Half-close so the peer sees EOF when the local side is done.
-        let _ = quic_send.finish();
+        let _ = quic_send.shutdown().await;
         res
     });
     let downstream = tokio::io::copy(&mut quic_recv, &mut io_w).await;
@@ -994,8 +1199,36 @@ async fn bridge_bidir(mut quic_recv: RecvStream, quic_send: SendStream, io: Boxe
     let _ = upstream.await;
     match downstream {
         Ok(_) => Ok(()),
+        // The v2 app-layer AEAD reports tampering as InvalidData: that is an
+        // authentication failure (exit 4), not a generic I/O error.
+        Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
+            Err(AppError::Auth(crate::framing::AUTH_FAILURE_MARKER.into()))
+        }
         Err(e) => Err(AppError::Runtime(format!("session I/O error: {e}"))),
     }
+}
+
+/// Fail closed unless the local OpenSSH client can negotiate the pinned
+/// post-quantum key exchange and AEAD cipher.
+fn require_pq_ssh(ssh_bin: &str) -> Result<()> {
+    let checks: [(&str, &str, &str); 3] = [
+        ("kex", "mlkem768x25519-sha256", "key exchange"),
+        ("cipher", "chacha20-poly1305@openssh.com", "cipher"),
+        ("mac", "hmac-sha2-256-etm@openssh.com", "MAC"),
+    ];
+    for (what, want, label) in checks {
+        let out = std::process::Command::new(ssh_bin)
+            .args(["-Q", what])
+            .output()
+            .map_err(|e| AppError::Usage(format!("cannot run `{ssh_bin} -Q {what}`: {e}")))?;
+        let text = String::from_utf8_lossy(&out.stdout);
+        if !out.status.success() || !text.lines().any(|l| l.trim() == want) {
+            return Err(AppError::Usage(format!(
+                "`{ssh_bin}` does not support the post-quantum {label} `{want}` required by --pqc-only"
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// A boxed, streaming local I/O object (TCP or Unix socket).
@@ -1006,6 +1239,10 @@ async fn bridge_bidir(mut quic_recv: RecvStream, quic_send: SendStream, io: Boxe
 pub trait AsyncIo: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> AsyncIo for T {}
 pub type BoxedIo = Box<dyn AsyncIo>;
+
+/// One direction of the QUIC-side stream: raw in v1, AEAD-framed in v2.
+pub type BoxedReader = Box<dyn AsyncRead + Unpin + Send>;
+pub type BoxedWriter = Box<dyn AsyncWrite + Unpin + Send>;
 
 /// Best-effort local username for session metadata.
 fn current_username() -> String {

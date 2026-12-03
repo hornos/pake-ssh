@@ -113,17 +113,22 @@ fn relay_urls(overrides: &[String]) -> Result<Vec<String>> {
 fn signaling_factory(
     mode: SignalingMode,
     relays: &[String],
+    pqc_only: bool,
 ) -> Result<Box<dyn SignalingFactory>> {
     let urls = relay_urls(relays)?;
     match mode {
-        SignalingMode::Nostr => Ok(Box::new(nostr::NostrFactory::new(urls))),
-        SignalingMode::Wormhole => Ok(Box::new(pake_ssh::signaling::wormhole::WormholeFactory::new(
-            wormhole_relay_url(relays)?,
-        ))),
+        SignalingMode::Nostr => Ok(Box::new(nostr::NostrFactory::new(urls, pqc_only))),
+        SignalingMode::Wormhole => Ok(Box::new(
+            pake_ssh::signaling::wormhole::WormholeFactory::new(
+                wormhole_relay_url(relays)?,
+                pqc_only,
+            ),
+        )),
         SignalingMode::Hybrid => Ok(Box::new(pake_ssh::signaling::HybridFactory {
-            nostr_factory: Box::new(nostr::NostrFactory::new(relay_urls(relays)?)),
+            nostr_factory: Box::new(nostr::NostrFactory::new(relay_urls(relays)?, pqc_only)),
             wormhole_factory: Box::new(pake_ssh::signaling::wormhole::WormholeFactory::new(
                 wormhole_relay_url(relays)?,
+                pqc_only,
             )),
         })),
     }
@@ -148,11 +153,21 @@ async fn serve_cmd(args: pake_ssh::cli::ServeArgs) -> Result<()> {
         ));
     }
     let target = resolve_target(&args.target)?;
-    let factory = signaling_factory(args.signaling, &args.relays)?;
+    // Post-quantum (protocol v2) is the default; `--no-pqc` is the explicit
+    // opt-out to the classical v1 protocol.
+    let pqc_only = !args.no_pqc;
+    let factory = signaling_factory(args.signaling, &args.relays, pqc_only)?;
+    // Default to 10 words (≥128-bit PSK) in post-quantum mode, 3 otherwise.
+    let words = args.words.unwrap_or(if pqc_only {
+        pake_ssh::code::PQC_MIN_WORDS
+    } else {
+        3
+    });
     let opts = ServeOpts {
         backend: args.backend,
         target,
-        words: args.words,
+        words,
+        pqc_only,
         ttl: Duration::from_secs(args.ttl),
         no_relay: args.no_relay,
         iroh_relay: args.iroh_relay.clone(),
@@ -178,9 +193,11 @@ async fn connect_cmd(args: pake_ssh::cli::ConnectArgs) -> Result<()> {
             )))
         }
     };
-    let factory = signaling_factory(args.signaling, &args.relays)?;
+    let pqc_only = !args.no_pqc;
+    let factory = signaling_factory(args.signaling, &args.relays, pqc_only)?;
     let opts = ConnectOpts {
         code: args.code,
+        pqc_only,
         no_relay: args.no_relay,
         iroh_relay: args.iroh_relay.clone(),
         ssh_bin: args.ssh_bin,

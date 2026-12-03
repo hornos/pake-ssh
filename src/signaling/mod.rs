@@ -75,10 +75,7 @@ pub struct ReceivedMsg {
 pub trait Signaling: Send {
     /// Broadcast a message content to the room. Must be delivered to every
     /// subscriber regardless of which relay they are attached to.
-    fn publish(
-        &self,
-        content: &str,
-    ) -> futures_util::future::BoxFuture<'_, Result<()>>;
+    fn publish(&self, content: &str) -> futures_util::future::BoxFuture<'_, Result<()>>;
 
     /// Receive the next matching message content, or `None` once the
     /// underlying transport is gone. Deduplicated and signature-verified.
@@ -99,12 +96,16 @@ pub trait SignalingFactory: Send + Sync {
 }
 
 /// Default public Nostr relays (spec §3.1).
-pub const DEFAULT_RELAYS: &[&str] = &[    "wss://relay.damus.io",
+pub const DEFAULT_RELAYS: &[&str] = &[
+    "wss://relay.damus.io",
     "wss://nos.lol",
     "wss://relay.snort.social",
 ];
 
+// The shared adapter types below this module stay grouped with their impls;
+// the unit tests are kept next to the helpers they cover.
 #[cfg(test)]
+#[allow(clippy::items_after_test_module)]
 mod tests {
     use super::*;
 
@@ -144,10 +145,7 @@ pub struct HybridSignaling {
 }
 
 impl Signaling for HybridSignaling {
-    fn publish(
-        &self,
-        content: &str,
-    ) -> futures_util::future::BoxFuture<'_, Result<()>> {
+    fn publish(&self, content: &str) -> futures_util::future::BoxFuture<'_, Result<()>> {
         let a = self.nostr.publish(content);
         let b = self.wormhole.publish(content);
         Box::pin(async move {

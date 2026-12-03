@@ -53,6 +53,8 @@ struct Inner {
     /// Stop signal.
     close_tx: watch::Sender<bool>,
     phase_counter: Mutex<u64>,
+    /// Unless `--no-pqc` is set: strict post-quantum TLS for the mailbox WebSocket.
+    pqc_only: bool,
 }
 
 /// A live wormhole mailbox subscription.
@@ -64,22 +66,30 @@ pub struct WormholeSignaling {
 /// Factory building [`WormholeSignaling`] handles for one mailbox URL.
 pub struct WormholeFactory {
     pub relay_url: String,
+    pub pqc_only: bool,
 }
 
 impl WormholeFactory {
-    pub fn new(relay_url: String) -> Self {
-        WormholeFactory { relay_url }
+    pub fn new(relay_url: String, pqc_only: bool) -> Self {
+        WormholeFactory {
+            relay_url,
+            pqc_only,
+        }
     }
 }
 
 impl crate::signaling::SignalingFactory for WormholeFactory {
     fn make(&self, slot: u16) -> Box<dyn Signaling> {
-        Box::new(WormholeSignaling::new(self.relay_url.clone(), slot))
+        Box::new(WormholeSignaling::new(
+            self.relay_url.clone(),
+            slot,
+            self.pqc_only,
+        ))
     }
 }
 
 impl WormholeSignaling {
-    pub fn new(relay_url: String, slot: u16) -> Self {
+    pub fn new(relay_url: String, slot: u16, pqc_only: bool) -> Self {
         let (incoming_tx, rx) = unbounded_channel::<ReceivedMsg>();
         let (cmd_tx, cmd_rx) = unbounded_channel::<WhCmd>();
         let (ready_tx, _) = watch::channel(false);
@@ -93,6 +103,7 @@ impl WormholeSignaling {
             incoming_tx,
             close_tx,
             phase_counter: Mutex::new(0),
+            pqc_only,
         });
 
         {
@@ -105,10 +116,7 @@ impl WormholeSignaling {
 }
 
 impl Signaling for WormholeSignaling {
-    fn publish(
-        &self,
-        content: &str,
-    ) -> futures_util::future::BoxFuture<'_, Result<()>> {
+    fn publish(&self, content: &str) -> futures_util::future::BoxFuture<'_, Result<()>> {
         // `add` carries the body hex-encoded.
         let body = hex::encode(content.as_bytes());
         let phase = {
@@ -156,9 +164,7 @@ impl Signaling for WormholeSignaling {
             }
             match tokio::time::timeout(timeout, ready.wait_for(|r| *r)).await {
                 Ok(Ok(_)) => Ok(()),
-                Ok(Err(_)) => Err(AppError::Signaling(
-                    "mailbox connection went away".into(),
-                )),
+                Ok(Err(_)) => Err(AppError::Signaling("mailbox connection went away".into())),
                 Err(_) => Err(AppError::Signaling(format!(
                     "mailbox server did not answer within {}s",
                     timeout.as_secs()
@@ -203,7 +209,7 @@ async fn mailbox_session_inner(
     mut cmd_rx: UnboundedReceiver<WhCmd>,
 ) -> std::result::Result<(), String> {
     let deadline = Instant::now() + CONNECT_TIMEOUT;
-    let (ws, _resp) = connect_with_retry(&relay_url, deadline).await?;
+    let (ws, _resp) = connect_with_retry(&relay_url, deadline, inner.pqc_only).await?;
 
     let (mut sink, mut stream) = ws.split();
     let mut close_rx = inner.close_tx.subscribe();
@@ -298,7 +304,10 @@ fn handle_mailbox_text(inner: &Arc<Inner>, side: &str, text: &str) -> Outbound {
     match v.get("type").and_then(|t| t.as_str()) {
         Some("welcome") => Outbound::None, // optional MOTD; ignored
         Some("claimed") => {
-            let mb = v.get("mailbox").and_then(|m| m.as_str()).unwrap_or_default();
+            let mb = v
+                .get("mailbox")
+                .and_then(|m| m.as_str())
+                .unwrap_or_default();
             Outbound::Open(mb.to_string())
         }
         Some("opened") => {
@@ -342,14 +351,20 @@ fn unix_now() -> u64 {
         .as_secs()
 }
 
-type MailboxStream = tokio_tungstenite::WebSocketStream<
-    tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
->;
+type MailboxStream =
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
 
 async fn connect_with_retry(
     url: &str,
     deadline: Instant,
-) -> std::result::Result<(MailboxStream, tokio_tungstenite::tungstenite::http::Response<Option<Vec<u8>>>), String> {
+    pqc_only: bool,
+) -> std::result::Result<
+    (
+        MailboxStream,
+        tokio_tungstenite::tungstenite::http::Response<Option<Vec<u8>>>,
+    ),
+    String,
+> {
     let mut backoff = Duration::from_secs(1);
     loop {
         if Instant::now() >= deadline {
@@ -362,7 +377,8 @@ async fn connect_with_retry(
             "User-Agent",
             "pake-ssh/0.1".parse().expect("valid header value"),
         );
-        let connector = tls_connector().map_err(|e| format!("tls setup: {e}"))?;
+        let config = crate::pqc::client_config(pqc_only).map_err(|e| format!("tls setup: {e}"))?;
+        let connector = Connector::Rustls(config);
         match connect_async_tls_with_config(request, None, false, Some(connector)).await {
             Ok(ws) => return Ok(ws),
             Err(_) => {
@@ -371,16 +387,4 @@ async fn connect_with_retry(
             }
         }
     }
-}
-
-fn tls_connector() -> Result<Connector> {
-    let provider = std::sync::Arc::new(rustls::crypto::ring::default_provider());
-    let mut roots = rustls::RootCertStore::empty();
-    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    let config = rustls::ClientConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
-        .map_err(|e| AppError::Runtime(e.to_string()))?
-        .with_root_certificates(roots)
-        .with_no_client_auth();
-    Ok(Connector::Rustls(std::sync::Arc::new(config)))
 }

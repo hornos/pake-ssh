@@ -8,7 +8,7 @@
 
 ## 1. Executive Summary & Goals
 
-`pake-ssh` is a zero-installation, single-binary tool that establishes an **ad-hoc, peer-to-peer (P2P) SSH session** between two machines—both potentially behind NAT or stateful firewalls—authenticated via a **one-time, 3-word Password-Authenticated Key Exchange (PAKE)** code over **untrusted public signaling relays** and **`iroh` QUIC NAT traversal**.
+`pake-ssh` is a zero-installation, single-binary tool that establishes an **ad-hoc, peer-to-peer (P2P) SSH session** between two machines—both potentially behind NAT or stateful firewalls—authenticated via a **one-time code** (10 words with a post-quantum ML-KEM handshake by default; a 3-word PAKE code with `--no-pqc`) over **untrusted public signaling relays** and **`iroh` QUIC NAT traversal**.
 
 To match the zero-friction user experience of **TeamViewer QuickSupport**, `pake-ssh` ships as a **single standalone executable** that launches directly into a minimalist native GUI when double-clicked (requiring no terminal literacy, installation, or admin rights for the person sharing access), while preserving full headless CLI ergonomics for power users and automation.
 
@@ -163,13 +163,14 @@ pake-ssh serve [OPTIONS]
 | :--- | :--- | :--- |
 | `--backend <MODE>` | `auto` | `auto` (use `127.0.0.1:22` if open, else built-in `russh`), `system`, or `builtin`. |
 | `--target <ADDR:PORT>` | `127.0.0.1:22` | Local SSH server endpoint when using `system` backend. |
-| `--words <N>` | `3` | Number of EFF Longlist words appended to the slot ID (minimum `3` on public relays; `~38.8` bits entropy). |
+| `--words <N>` | `10` (`3` with `--no-pqc`) | Number of EFF Longlist words appended to the slot ID (minimum `3`; `~38.8` bits at 3 words, `~142` bits at 10 words). Maximum `12`. Values below `10` require `--no-pqc`. |
 | `--ttl <SECONDS>` | `180` | Maximum lifetime of the unclaimed PAKE code before automatic teardown. |
 | `--signaling <MODE>` | `nostr` | Signaling backend: `nostr`, `wormhole`, or `hybrid`. |
 | `--relay <URL>` | Built-in public list | Custom signaling relay URL(s); repeatable for multi-relay redundancy. |
 | `--iroh-relay <URL>` | `iroh` default relays | Custom `iroh` relay URL for symmetric NAT fallback. |
 | `--no-relay` | `false` | Require direct P2P UDP hole-punching; fail if `iroh` cannot establish a direct path. |
-| `--keep-alive` | `false` | Remain running after session disconnect (generates a fresh slot and 3-word code per session). |
+| `--keep-alive` | `false` | Remain running after session disconnect (generates a fresh slot and code per session). |
+| `--no-pqc` | `false` | Opt out of the post-quantum default to protocol v1 (classical SPAKE2, 3-word code, default TLS groups). **Not quantum-safe.** Without it, protocol v2 (§5.4) is used: ML-KEM-768 + a ≥10-word code, hybrid ML-KEM TLS on every transport, app-layer AEAD over QUIC, ML-KEM-pinned SSH key exchange. Fails closed. |
 | `--json` | `false` | Emit machine-readable JSON events (`{"event":"ready","code":"7-amber-falcon-velvet","user":"alice"}`). |
 
 ### 4.3 `pake-ssh connect`
@@ -188,11 +189,12 @@ pake-ssh connect <PAKE_CODE> [OPTIONS] [-- <SSH_ARGS>...]
 | `--ssh-bin <PATH>` | `ssh` | Path to the OpenSSH client binary to invoke. |
 | `--local-port <PORT>` | `0` (disabled) | Bind a local TCP loopback port instead of `ProxyCommand` IPC mode. |
 | `--strict-host-key` | `no` (ephemeral) | Host key checking policy passed to `ssh` (`accept-new`, `yes`, or `no`). |
+| `--no-pqc` | `false` | Protocol v1 client (classical). Requires a ≥10-word code otherwise and must match `serve`'s mode. |
 
 ### 4.4 Exit Codes
 * `0`: Clean session termination.
 * `1`: General runtime or I/O error.
-* `2`: Invalid CLI arguments or malformed PAKE code (e.g., fewer than 3 words on public relays).
+* `2`: Invalid CLI arguments or malformed PAKE code (e.g., fewer than 3 words; fewer than 10 words unless `--no-pqc` is set).
 * `3`: Signaling relay connection failure or timeout (`--ttl` expired).
 * `4`: PAKE authentication failed (wrong code, key confirmation mismatch, or user rejected consent prompt).
 * `5`: `iroh` NAT traversal failed (and `--no-relay` was set or relay was unreachable).
@@ -202,7 +204,12 @@ pake-ssh connect <PAKE_CODE> [OPTIONS] [-- <SSH_ARGS>...]
 
 ## 5. Hardened PAKE & Public Signaling Protocol
 
-### 5.1 3-Word PAKE Code Format & Entropy
+### 5.1 One-Time Code Format & Entropy
+
+> **Default:** the post-quantum protocol v2 (§5.4) with a 10-word code is
+> used unless `--no-pqc` is passed. §5.1–§5.3 describe the code format and
+> the classical v1 handshake that `--no-pqc` selects.
+
 ```text
 <slot_id>-<word_1>-<word_2>-<word_3>[-<word_n>]
 ```
@@ -245,6 +252,56 @@ The secret words are **never** transmitted or hashed into relay tags/topics:
 4. **Client Confirmation (`connect`):**
    * Verifies `mac_serve`, decrypts `enc_payload_serve` (auto-populating the remote `username` so the GUI user doesn't even have to type `user@`), and closes all public signaling relay WebSockets immediately.
 
+### 5.4 Post-Quantum Mode (Protocol v2 — the default; `--no-pqc` opts out)
+
+SPAKE2 over an elliptic curve is **not** post-quantum: Shor's algorithm
+solves the group problem, after which the ~38.8-bit 3-word code can be
+recovered offline. No audited PAKE that is post-quantum safe for a
+low-entropy human code exists today, so v2 replaces the PAKE with a
+**PSK-authenticated KEM** and raises the code entropy:
+
+* **Code:** at least **10 EFF words** (≥128 bits; `serve` defaults to 10,
+  `--no-pqc` to 3). The code string is expanded into a 256-bit PSK with
+  `HKDF-SHA256`. A shorter code is a usage error (exit 2) and is rejected
+  before any network activity.
+* **Handshake** — same three-message shape, distinguished by `v: 2`:
+  1. `serve` generates an **ML-KEM-768** key pair and publishes
+     `Msg1 = { v: 2, role: "serve", serve_nonce, ek }`.
+  2. `connect` encapsulates to `ek`, derives the keys and publishes
+     `Msg2 = { v: 2, role: "connect", connect_nonce, ct, mac_connect, enc_addr_connect }`.
+  3. `serve` decapsulates `ct`, verifies `mac_connect`, and replies with
+     `Msg3 = { v: 2, role: "serve", mac_serve, enc_payload_serve }`.
+* **Key schedule:**
+  `psk = HKDF(code)`; `transcript = SHA-256(v2-label ‖ serve_nonce ‖ ek ‖ connect_nonce ‖ ct)`;
+  `ikm = psk ‖ ML-KEM shared secret ‖ transcript`; `salt = serve_nonce ‖ connect_nonce`.
+  HKDF-SHA256 expands six 256-bit keys with `v2` labels:
+  `k_confirm_connect`, `k_confirm_serve`, `k_sig_aead`, `k_quic_psk`,
+  `k_app_c2s`, `k_app_s2c`. The single-attempt bailout (exit 4) is unchanged.
+* **Transport policy (fails closed):**
+  * `iroh` QUIC, `iroh` relays and the signaling WebSockets use rustls with
+    the **hybrid `X25519MLKEM768`** key-exchange group and TLS 1.3 only.
+    AES-128-GCM stays listed because QUIC requires it for initial packets;
+    AES-256-GCM and ChaCha20-Poly1305 are preferred.
+  * The QUIC stream advertises the `pake-ssh/v2` ALPN, so a v1 peer cannot
+    connect to a v2 endpoint.
+  * Every byte after the handshake is wrapped in an independent
+    **app-layer ChaCha20-Poly1305** layer (`u32 len ‖ ciphertext`, per-direction
+    keys, 64-bit counters) keyed by `k_app_c2s` / `k_app_s2c`. The stream-binding
+    token is its first frame. This removes the Ed25519 `iroh` node identity from
+    the trust path: a relay that could forge it still sees only ciphertext.
+  * The inner SSH key exchange is pinned to `mlkem768x25519-sha256` with
+    `chacha20-poly1305@openssh.com` and HMAC-SHA2, both for the system `ssh`
+    client (which must support them) and for the built-in `russh` server.
+
+**Honest limits.** Signature schemes that are still classical in v2:
+`iroh` node identity (Ed25519), Nostr event signatures (secp256k1, ephemeral),
+and the built-in SSH host key (Ed25519 — `russh`/`ssh-key` have no ML-DSA
+yet). None of them is a trust anchor in v2: authentication rests on the
+ML-KEM + PSK key confirmation and the app-layer AEAD, and confidentiality
+rests on ML-KEM plus 256-bit symmetric primitives (~128-bit security against
+Grover). Protocol v1 (`--no-pqc`) remains quantum-vulnerable and is kept only for
+compatibility with peers that cannot run v2; it is never selected implicitly.
+
 ---
 
 ## 6. `iroh` NAT Traversal, Built-In SSHD & Hand-Off
@@ -278,6 +335,7 @@ To achieve true TeamViewer QuickSupport plug-and-play on desktops where `sshd` i
 | **Offline Dictionary Attack** | SPAKE2 over Ristretto255 leaks zero verifiable information about $P$ from intercepted messages $X^*, Y^*$. |
 | **Local Port Hijacking** | Neither the built-in `russh` backend nor the `ProxyCommand` client opens a listening TCP socket on `127.0.0.1` by default. |
 | **Unconfigured / Missing Host `sshd`** | Built-in in-memory `russh` server works on stock Windows, macOS, and Linux desktops without admin installation or firewall changes. |
+| **Cryptographically Relevant Quantum Computer** | The default protocol v2 (§5.4) uses ML-KEM-768 + a ≥128-bit PSK, hybrid ML-KEM TLS and an app-layer AEAD; the remaining classical signatures are not trust anchors. The `--no-pqc` opt-out (v1) is **not** resistant: SPAKE2, X25519 TLS and Ed25519/secp256k1 signatures are all broken. |
 
 ---
 

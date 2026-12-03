@@ -44,10 +44,7 @@ enum ShareState {
         peer_os: String,
     },
     /// The authenticated session is up.
-    Connected {
-        peer_user: String,
-        since: Instant,
-    },
+    Connected { peer_user: String, since: Instant },
     /// No session: idle after a disconnect/rotation/error.
     Ended {
         code: Option<String>,
@@ -90,6 +87,7 @@ enum GuiCmd {
         backend: crate::backend::BackendMode,
         no_relay: bool,
         require_consent: bool,
+        pqc_only: bool,
     },
     /// Panic kill switch: tear the session down and invalidate the code.
     StopShare,
@@ -122,14 +120,7 @@ pub fn launch(initial_code: Option<String>, tab: GuiTab) -> Result<()> {
     let result = eframe::run_native(
         "pake-ssh",
         options,
-        Box::new(move |cc| {
-            Ok(Box::new(PakeApp::new(
-                cc,
-                rt,
-                initial_code,
-                tab,
-            )))
-        }),
+        Box::new(move |cc| Ok(Box::new(PakeApp::new(cc, rt, initial_code, tab)))),
     );
     result.map_err(|e| AppError::Runtime(format!("gui: {e}")))
 }
@@ -161,6 +152,7 @@ async fn manager(
                 backend,
                 no_relay,
                 require_consent,
+                pqc_only,
             } => {
                 if let Some(h) = current.take() {
                     h.abort();
@@ -181,7 +173,12 @@ async fn manager(
                 let opts = session::ServeOpts {
                     backend,
                     target: "127.0.0.1:22".parse().expect("valid socket addr"),
-                    words: 3,
+                    words: if pqc_only {
+                        crate::code::PQC_MIN_WORDS
+                    } else {
+                        3
+                    },
+                    pqc_only,
                     ttl: TTL,
                     no_relay,
                     iroh_relay: None,
@@ -199,6 +196,7 @@ async fn manager(
                         .iter()
                         .map(|s| s.to_string())
                         .collect(),
+                    pqc_only,
                 );
                 let run_shared = shared.clone();
                 let run_ctx = ctx.clone();
@@ -226,8 +224,9 @@ async fn manager(
                     h.abort();
                 }
                 let keep_code = match shared.get() {
-                    ShareState::Sharing { code, .. }
-                    | ShareState::AwaitingConsent { code, .. } => Some(code),
+                    ShareState::Sharing { code, .. } | ShareState::AwaitingConsent { code, .. } => {
+                        Some(code)
+                    }
                     _ => None,
                 };
                 shared.set(ShareState::Ended {
@@ -298,7 +297,9 @@ fn apply_event(shared: &Shared, ev: SessionEvent) {
             backend,
             expires_at: Instant::now() + TTL,
         },
-        SessionEvent::Connecting { peer_user, peer_os, .. } => ShareState::AwaitingConsent {
+        SessionEvent::Connecting {
+            peer_user, peer_os, ..
+        } => ShareState::AwaitingConsent {
             code: keep_code.unwrap_or_default(),
             peer_user,
             peer_os,
@@ -336,6 +337,8 @@ struct Settings {
     backend: crate::backend::BackendMode,
     no_relay: bool,
     require_consent: bool,
+    /// Post-quantum sharing (protocol v2, 10-word code) — the default.
+    pqc_only: bool,
 }
 
 impl Default for Settings {
@@ -345,6 +348,9 @@ impl Default for Settings {
             no_relay: false,
             // Spec §2.3: consent prompt ON by default in the GUI.
             require_consent: true,
+            // Post-quantum sharing is the default; unchecking it in Settings
+            // is the explicit opt-out to the classical 3-word protocol.
+            pqc_only: true,
         }
     }
 }
@@ -386,8 +392,14 @@ impl PakeApp {
             backend: initial.backend,
             no_relay: initial.no_relay,
             require_consent: initial.require_consent,
+            pqc_only: initial.pqc_only,
         });
-        spawn_share(rt.handle(), shared.clone(), egui::Context::default(), cmd_rx);
+        spawn_share(
+            rt.handle(),
+            shared.clone(),
+            egui::Context::default(),
+            cmd_rx,
+        );
         // NOTE: the egui context is provided later via `update`; the manager
         // repaints are driven by shared-state polling plus our repaint timer.
         PakeApp {
@@ -411,6 +423,7 @@ impl PakeApp {
             backend: self.settings.backend,
             no_relay: self.settings.no_relay,
             require_consent: self.settings.require_consent,
+            pqc_only: self.settings.pqc_only,
         });
     }
 
@@ -528,8 +541,11 @@ impl PakeApp {
                     ui.label(format!("User Account:  {user} (auto-detected)"));
                     ui.label(format!("SSH Backend:   {backend}"));
                     let remaining = expires_at.saturating_duration_since(Instant::now());
-                    ui.label(format!("Expires in:    {:02}:{:02}", 
-                        remaining.as_secs() / 60, remaining.as_secs() % 60));
+                    ui.label(format!(
+                        "Expires in:    {:02}:{:02}",
+                        remaining.as_secs() / 60,
+                        remaining.as_secs() % 60
+                    ));
                     ui.add_space(10.0);
                     ui.horizontal(|ui| {
                         ui.colored_label(egui::Color32::GREEN, "●");
@@ -540,8 +556,7 @@ impl PakeApp {
                     ui.add_space(30.0);
                     ui.vertical_centered(|ui| {
                         ui.label(
-                            egui::RichText::new("A helper authenticated with your code")
-                                .size(16.0),
+                            egui::RichText::new("A helper authenticated with your code").size(16.0),
                         );
                         ui.label(format!("{peer_user} is waiting for your approval…"));
                         ui.add_space(10.0);
@@ -575,8 +590,7 @@ impl PakeApp {
                         if ui
                             .add(
                                 egui::Button::new(
-                                    egui::RichText::new("✕  Disconnect / Kill Session")
-                                        .strong(),
+                                    egui::RichText::new("✕  Disconnect / Kill Session").strong(),
                                 )
                                 .fill(egui::Color32::DARK_RED),
                             )
@@ -603,7 +617,18 @@ impl PakeApp {
                 ui.separator();
                 ui.collapsing("⚙ Settings", |ui| {
                     ui.checkbox(&mut self.settings.require_consent, "Require consent prompt");
-                    ui.checkbox(&mut self.settings.no_relay, "Strict direct P2P (no relay fallback)");
+                    ui.checkbox(
+                        &mut self.settings.no_relay,
+                        "Strict direct P2P (no relay fallback)",
+                    );
+                    ui.checkbox(
+                        &mut self.settings.pqc_only,
+                        "Post-quantum (recommended): 10-word code, ML-KEM",
+                    )
+                    .on_hover_text(
+                        "Off = --no-pqc: 3-word code with classical cryptography, \
+                         not resistant to a quantum computer",
+                    );
                     egui::ComboBox::from_label("SSH Backend")
                         .selected_text(format!("{:?}", self.settings.backend))
                         .show_ui(ui, |ui| {
@@ -634,7 +659,7 @@ impl PakeApp {
     fn connect_tab(&mut self, ui: &mut egui::Ui) {
         egui::CentralPanel::default().show(ui, |ui| {
             ui.add_space(10.0);
-            ui.label("Enter the 3-word code from your helper:");
+            ui.label("Enter the one-time code from your helper:");
             ui.add_space(6.0);
             let hint = if self.connect_code.is_empty() {
                 "e.g. 4321-amber-falcon-velvet"
@@ -647,14 +672,18 @@ impl PakeApp {
                     .font(egui::TextStyle::Monospace)
                     .desired_width(ui.available_width()),
             );
+            ui.add_space(4.0);
+            ui.checkbox(
+                &mut self.settings.pqc_only,
+                "Host is post-quantum (default): 10-word code",
+            )
+            .on_hover_text("Untick only if the host was shared with --no-pqc");
             ui.add_space(8.0);
             if ui
-                .add(egui::Button::new(
-                    egui::RichText::new("Connect").strong(),
-                ))
+                .add(egui::Button::new(egui::RichText::new("Connect").strong()))
                 .clicked()
             {
-                match open_terminal_connect(&self.connect_code) {
+                match open_terminal_connect(&self.connect_code, self.settings.pqc_only) {
                     Ok(()) => {
                         self.connect_status =
                             "Terminal opened — the SSH session runs there.".into();
@@ -733,10 +762,12 @@ fn status_paint(state: &ShareState) -> (egui::Color32, &'static str) {
 /// Open the user's native terminal emulator running
 /// `pake-ssh connect <code>` (spec §2.3 item 5: the GUI may hand the session
 /// to the user's preferred terminal instead of embedding one).
-fn open_terminal_connect(code: &str) -> Result<()> {
-    let code = crate::code::PakeCode::parse(code)
-        .map_err(|e| AppError::Usage(e.to_string()))?
-        .to_string();
+fn open_terminal_connect(code: &str, pqc_only: bool) -> Result<()> {
+    let code = crate::code::PakeCode::parse(code).map_err(|e| AppError::Usage(e.to_string()))?;
+    if pqc_only {
+        code.require_pq()?;
+    }
+    let code = code.to_string();
     let exe = std::env::current_exe()
         .map(|p| p.to_string_lossy().into_owned())
         .unwrap_or_else(|_| "pake-ssh".into());
@@ -765,7 +796,11 @@ fn open_terminal_connect(code: &str) -> Result<()> {
             prog.to_string()
         };
         let mut cmd = std::process::Command::new(&program);
-        cmd.args(*prefix).arg(&exe).arg("connect").arg(&code);
+        cmd.args(*prefix).arg(&exe).arg("connect");
+        if !pqc_only {
+            cmd.arg("--no-pqc");
+        }
+        cmd.arg(&code);
         match cmd.spawn() {
             Ok(_) => return Ok(()),
             Err(_) => continue,

@@ -13,10 +13,30 @@
 use crate::error::{AppError, Result};
 use serde::{Deserialize, Serialize};
 
+/// SPAKE2 protocol version (default, 3-word code).
 pub const PROTOCOL_VERSION: u32 = 1;
+/// ML-KEM + PSK protocol version (`--pqc-only`, high-entropy code).
+pub const PROTOCOL_VERSION_V2: u32 = 2;
 
-/// ALPN protocol identifier for the `iroh` QUIC session.
+/// FIPS 203 ML-KEM-768 encapsulation-key size in bytes.
+pub const MLKEM768_EK_LEN: usize = 1184;
+/// FIPS 203 ML-KEM-768 ciphertext size in bytes.
+pub const MLKEM768_CT_LEN: usize = 1088;
+
+/// ALPN protocol identifier for the v1 `iroh` QUIC session.
 pub const ALPN: &[u8] = b"pake-ssh/v1";
+/// ALPN protocol identifier for the post-quantum v2 `iroh` QUIC session.
+pub const ALPN_V2: &[u8] = b"pake-ssh/v2";
+
+/// The ALPN for the selected protocol mode. Mismatched peers fail closed at
+/// the QUIC handshake instead of silently falling back to classical crypto.
+pub fn alpn(pqc_only: bool) -> &'static [u8] {
+    if pqc_only {
+        ALPN_V2
+    } else {
+        ALPN
+    }
+}
 
 /// Msg1 — `serve`'s SPAKE2 initiation (spec §5.3 step 1).
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -51,12 +71,48 @@ pub struct Msg3 {
     pub enc_payload_serve: String,
 }
 
+/// Msg1 v2 — `serve`'s ML-KEM-768 encapsulation key (spec §5.3, PQ mode).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Msg1Pq {
+    pub v: u32,
+    pub role: String,
+    /// 128-bit random nonce (hex, 16 bytes).
+    pub serve_nonce: String,
+    /// ML-KEM-768 encapsulation key (hex, 1184 bytes).
+    pub ek: String,
+}
+
+/// Msg2 v2 — `connect`'s ML-KEM ciphertext, key confirmation and encrypted
+/// `iroh` `EndpointAddr`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Msg2Pq {
+    pub v: u32,
+    pub role: String,
+    pub connect_nonce: String,
+    /// ML-KEM-768 ciphertext (hex, 1088 bytes).
+    pub ct: String,
+    pub mac_connect: String,
+    pub enc_addr_connect: String,
+}
+
+/// Msg3 v2 — `serve`'s key confirmation and encrypted host payload.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Msg3Pq {
+    pub v: u32,
+    pub role: String,
+    pub mac_serve: String,
+    pub enc_payload_serve: String,
+}
+
 /// Anything a signaling room can deliver to us.
 #[derive(Debug, Clone)]
 pub enum Inbound {
     M1(Msg1),
     M2(Msg2),
     M3(Msg3),
+    M1Pq(Msg1Pq),
+    M2Pq(Msg2Pq),
+    M3Pq(Msg3Pq),
 }
 
 fn decode_hex_field(raw: &str, what: &str, want: Option<usize>) -> Result<Vec<u8>> {
@@ -108,6 +164,41 @@ impl Msg3 {
     }
 }
 
+impl Msg1Pq {
+    pub fn nonce_bytes(&self) -> Result<[u8; 16]> {
+        let v = decode_hex_field(&self.serve_nonce, "serve_nonce", Some(16))?;
+        Ok(v.try_into().unwrap())
+    }
+    pub fn ek_bytes(&self) -> Result<Vec<u8>> {
+        decode_hex_field(&self.ek, "ek", Some(MLKEM768_EK_LEN))
+    }
+}
+
+impl Msg2Pq {
+    pub fn nonce_bytes(&self) -> Result<[u8; 16]> {
+        let v = decode_hex_field(&self.connect_nonce, "connect_nonce", Some(16))?;
+        Ok(v.try_into().unwrap())
+    }
+    pub fn ct_bytes(&self) -> Result<Vec<u8>> {
+        decode_hex_field(&self.ct, "ct", Some(MLKEM768_CT_LEN))
+    }
+    pub fn mac_connect_bytes(&self) -> Result<Vec<u8>> {
+        decode_hex_field(&self.mac_connect, "mac_connect", Some(32))
+    }
+    pub fn enc_addr_connect_bytes(&self) -> Result<Vec<u8>> {
+        decode_hex_field(&self.enc_addr_connect, "enc_addr_connect", None)
+    }
+}
+
+impl Msg3Pq {
+    pub fn mac_serve_bytes(&self) -> Result<Vec<u8>> {
+        decode_hex_field(&self.mac_serve, "mac_serve", Some(32))
+    }
+    pub fn enc_payload_serve_bytes(&self) -> Result<Vec<u8>> {
+        decode_hex_field(&self.enc_payload_serve, "enc_payload_serve", None)
+    }
+}
+
 fn check_role(role: &str, want: &str) -> Result<()> {
     if role != want {
         return Err(AppError::Runtime(format!(
@@ -121,39 +212,55 @@ fn check_role(role: &str, want: &str) -> Result<()> {
 pub fn decode_msg(content: &str) -> Result<Inbound> {
     let v: serde_json::Value = serde_json::from_str(content)
         .map_err(|e| AppError::Runtime(format!("undecodable signaling message: {e}")))?;
-    let version = v
-        .get("v")
-        .and_then(|x| x.as_u64())
-        .unwrap_or(0);
-    if version != u64::from(PROTOCOL_VERSION) {
-        return Err(AppError::Runtime(format!(
-            "unsupported protocol version {version} (want {PROTOCOL_VERSION})"
-        )));
-    }
+    let version = v.get("v").and_then(|x| x.as_u64()).unwrap_or(0);
     let role = v
         .get("role")
         .and_then(|x| x.as_str())
         .unwrap_or_default()
         .to_string();
-    match role.as_str() {
-        "serve" => {
-            // Msg1 has `serve_nonce`; Msg3 has `mac_serve`.
-            if v.get("serve_nonce").is_some() {
-                let m: Msg1 = serde_json::from_value(v)?;
-                check_role(&m.role, "serve")?;
-                Ok(Inbound::M1(m))
-            } else {
-                let m: Msg3 = serde_json::from_value(v)?;
-                check_role(&m.role, "serve")?;
-                Ok(Inbound::M3(m))
+    match version {
+        x if x == u64::from(PROTOCOL_VERSION) => match role.as_str() {
+            "serve" => {
+                // Msg1 has `serve_nonce`; Msg3 has `mac_serve`.
+                if v.get("serve_nonce").is_some() {
+                    let m: Msg1 = serde_json::from_value(v)?;
+                    check_role(&m.role, "serve")?;
+                    Ok(Inbound::M1(m))
+                } else {
+                    let m: Msg3 = serde_json::from_value(v)?;
+                    check_role(&m.role, "serve")?;
+                    Ok(Inbound::M3(m))
+                }
             }
-        }
-        "connect" => {
-            let m: Msg2 = serde_json::from_value(v)?;
-            check_role(&m.role, "connect")?;
-            Ok(Inbound::M2(m))
-        }
-        other => Err(AppError::Runtime(format!("unknown message role `{other}`"))),
+            "connect" => {
+                let m: Msg2 = serde_json::from_value(v)?;
+                check_role(&m.role, "connect")?;
+                Ok(Inbound::M2(m))
+            }
+            other => Err(AppError::Runtime(format!("unknown message role `{other}`"))),
+        },
+        x if x == u64::from(PROTOCOL_VERSION_V2) => match role.as_str() {
+            "serve" => {
+                if v.get("serve_nonce").is_some() {
+                    let m: Msg1Pq = serde_json::from_value(v)?;
+                    check_role(&m.role, "serve")?;
+                    Ok(Inbound::M1Pq(m))
+                } else {
+                    let m: Msg3Pq = serde_json::from_value(v)?;
+                    check_role(&m.role, "serve")?;
+                    Ok(Inbound::M3Pq(m))
+                }
+            }
+            "connect" => {
+                let m: Msg2Pq = serde_json::from_value(v)?;
+                check_role(&m.role, "connect")?;
+                Ok(Inbound::M2Pq(m))
+            }
+            other => Err(AppError::Runtime(format!("unknown message role `{other}`"))),
+        },
+        other => Err(AppError::Runtime(format!(
+            "unsupported protocol version {other} (want {PROTOCOL_VERSION} or {PROTOCOL_VERSION_V2})"
+        ))),
     }
 }
 
@@ -200,7 +307,11 @@ pub fn validate_host_pubkey(line: &str) -> Option<&str> {
     {
         return None;
     }
-    if body.is_empty() || !body.chars().all(|c| c.is_ascii_alphanumeric() || c == '=' || c == '+' || c == '/') {
+    if body.is_empty()
+        || !body
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '=' || c == '+' || c == '/')
+    {
         return None;
     }
     Some(line)
@@ -240,9 +351,52 @@ mod tests {
         assert!(matches!(decode_msg(&json).unwrap(), Inbound::M3(_)));
         assert!(matches!(m.mac_serve_bytes().unwrap(), _));
 
-        let bad = json.replace("\"v\":1", "\"v\":2");
+        let bad = json.replace("\"v\":1", "\"v\":99");
         assert!(decode_msg(&bad).is_err());
         assert!(decode_msg("not json").is_err());
+    }
+
+    #[test]
+    fn pq_messages_roundtrip_and_validate_sizes() {
+        let m1 = Msg1Pq {
+            v: PROTOCOL_VERSION_V2,
+            role: "serve".into(),
+            serve_nonce: hex::encode([4u8; 16]),
+            ek: hex::encode(vec![5u8; MLKEM768_EK_LEN]),
+        };
+        let json = serde_json::to_string(&m1).unwrap();
+        match decode_msg(&json).unwrap() {
+            Inbound::M1Pq(m) => {
+                assert_eq!(m.nonce_bytes().unwrap(), [4u8; 16]);
+                assert_eq!(m.ek_bytes().unwrap().len(), MLKEM768_EK_LEN);
+            }
+            _ => panic!("wrong variant"),
+        }
+        let too_short = Msg1Pq {
+            ek: hex::encode(vec![5u8; MLKEM768_EK_LEN - 1]),
+            ..m1
+        };
+        assert!(too_short.ek_bytes().is_err());
+
+        let m2 = Msg2Pq {
+            v: PROTOCOL_VERSION_V2,
+            role: "connect".into(),
+            connect_nonce: hex::encode([6u8; 16]),
+            ct: hex::encode(vec![7u8; MLKEM768_CT_LEN]),
+            mac_connect: hex::encode([8u8; 32]),
+            enc_addr_connect: hex::encode([9u8; 40]),
+        };
+        let json = serde_json::to_string(&m2).unwrap();
+        assert!(matches!(decode_msg(&json).unwrap(), Inbound::M2Pq(_)));
+
+        let m3 = Msg3Pq {
+            v: PROTOCOL_VERSION_V2,
+            role: "serve".into(),
+            mac_serve: hex::encode([10u8; 32]),
+            enc_payload_serve: hex::encode([11u8; 40]),
+        };
+        let json = serde_json::to_string(&m3).unwrap();
+        assert!(matches!(decode_msg(&json).unwrap(), Inbound::M3Pq(_)));
     }
 
     #[test]
@@ -265,17 +419,17 @@ mod host_pubkey_validation_tests {
 
     #[test]
     fn accepts_normal_openssh_lines() {
-        assert!(validate_host_pubkey("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIPpJ0mJXy1L2r0Z+7sGv1Hq3Wd1fQ2wS4mR9uK8bI6Yc").is_some());
+        assert!(validate_host_pubkey(
+            "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIPpJ0mJXy1L2r0Z+7sGv1Hq3Wd1fQ2wS4mR9uK8bI6Yc"
+        )
+        .is_some());
         assert!(validate_host_pubkey("  ssh-ed25519 AAAAC3Nza=  ").is_some()); // trimmed
     }
 
     #[test]
     fn rejects_newline_injection() {
         // The classic known_hosts smuggling attempt.
-        assert!(validate_host_pubkey(
-            "ssh-ed25519 AAAA\n* ssh-ed25519 ATTACKERKEY"
-        )
-        .is_none());
+        assert!(validate_host_pubkey("ssh-ed25519 AAAA\n* ssh-ed25519 ATTACKERKEY").is_none());
         assert!(validate_host_pubkey("ssh-ed25519 AAAA\r\n* ssh-ed25519 AAAA").is_none());
     }
 

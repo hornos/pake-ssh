@@ -2,7 +2,7 @@
 name = "pake-ssh"
 version = "0.1.0"
 edition = "2021"
-description = "Ad-hoc P2P SSH sessions authenticated by a one-time 3-word PAKE code, over untrusted public relays"
+description = "Ad-hoc P2P SSH sessions authenticated by a one-time 10-word code, over untrusted public relays — post-quantum (ML-KEM-768) by default"
 license = "MIT OR Apache-2.0"
 rust-version = "1.85"
 
@@ -22,6 +22,8 @@ serde_json = "1"
 
 # PAKE & symmetric crypto
 spake2 = { version = "0.5.0-pre.0", features = ["getrandom"] }
+# Post-quantum KEM used by the default protocol v2 handshake (FIPS 203).
+ml-kem = { version = "0.3", features = ["getrandom", "zeroize"] }
 hkdf = "0.12"
 sha2 = "0.10"
 hmac = "0.12"
@@ -30,8 +32,9 @@ subtle = "2"
 rand = "0.10"
 hex = "0.4"
 
-# P2P NAT traversal
-iroh = "1.5"
+# P2P NAT traversal. `tls-aws-lc-rs` is needed for the hybrid
+# X25519MLKEM768 TLS group used by the default post-quantum mode; `--no-pqc` keeps the ring default.
+iroh = { version = "1.5", features = ["tls-aws-lc-rs"] }
 
 # Built-in ephemeral SSH server (M2)
 russh = "0.65"
@@ -39,7 +42,7 @@ portable-pty = "0.9"
 
 # Public signaling (Nostr) adapters
 tokio-tungstenite = { version = "0.30", features = ["rustls-tls-webpki-roots"] }
-rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "aws_lc_rs", "std", "tls12", "logging"] }
 webpki-roots = "0.26"
 secp256k1 = { version = "0.33", features = ["rand", "global-context"] }
 

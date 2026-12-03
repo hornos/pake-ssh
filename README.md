@@ -12,31 +12,43 @@ builds with `--features gui`.
 
 ```text
 pake-ssh serve          # on the machine you want to reach
-    4321-oatmeal-falcon-velvet        ← share this code out-of-band
+    4321-oatmeal-falcon-velvet-acorn-…    ← 10-word code, share it out-of-band
 
-pake-ssh connect 4321-oatmeal-falcon-velvet   # on the helper's machine
+pake-ssh connect <10-word-code>   # on the helper's machine
     → spawns your normal ssh client, P2P, no port forwarding
+
+# compatibility with an old peer: classical 3-word code (NOT quantum-safe)
+pake-ssh serve --no-pqc
+pake-ssh connect <3-word-code> --no-pqc
 ```
+
+Post-quantum cryptography (ML-KEM-768, hybrid ML-KEM TLS) is the default.
+`--no-pqc` is the explicit opt-out to the classical 3-word protocol; see
+[Post-quantum mode](#post-quantum-mode) for what the default guarantees and
+what stays classical.
 
 ## How it works
 
-1. `serve` generates a one-time code `<slot>-<word1>-<word2>-<word3>`
-   (4-digit slot + 3 words from the EFF long list, ~38.8 bits of entropy)
-   and publishes a **SPAKE2** initiation to ephemeral Nostr events
+1. `serve` generates a one-time code `<slot>-<word1>-…-<word10>` (4-digit
+   slot + 10 words from the EFF long list, ~142 bits of entropy) and publishes
+   an **ML-KEM-768 encapsulation key** to ephemeral Nostr events
    (`kind: 25050`) on redundant public relays and/or a Magic Wormhole
    mailbox, addressed only by a hashed, 10-minute-scoped room tag (nostr)
    or a numeric nameplate (wormhole). Relays never see the words, the iroh
    node id, or any plaintext.
-2. `connect` locks onto that initiation, completes the SPAKE2 exchange,
-   verifies key confirmation (single attempt, constant time), and both
-   peers derive `k_confirm_*`, `k_sig_aead`, `k_quic_psk` via HKDF-SHA256.
+2. `connect` encapsulates a shared secret to that key, combines it with a
+   key derived from the code, verifies key confirmation (single attempt,
+   constant time), and both peers derive `k_confirm_*`, `k_sig_aead`,
+   `k_quic_psk` and the app-layer keys via HKDF-SHA256.
 3. The two peers exchange their `iroh` `EndpointAddr` descriptors inside
    `ChaCha20-Poly1305(k_sig_aead)` envelopes and immediately drop all relay
    connections.
 4. `iroh` punches a direct P2P QUIC connection (encrypted TLS 1.3 relay
-   fallback if both NATs block UDP). The first 32 bytes on the stream must
-   match `HMAC-SHA256(k_quic_psk, "pake-ssh-stream-bind-v1")`, binding the
-   transport cryptographically to the PAKE exchange.
+   fallback if both NATs block UDP), negotiated with the hybrid
+   `X25519MLKEM768` group. The first frame on the stream must match
+   `HMAC-SHA256(k_quic_psk, "pake-ssh-stream-bind-v1")`, binding the
+   transport cryptographically to the handshake; every following frame is
+   protected by the app-layer `ChaCha20-Poly1305` keys.
 5. The host bridges the authenticated stream to its SSH backend:
    * `system` — the local `sshd` (127.0.0.1:22);
    * `builtin` — a full **in-memory `russh` SSH2 server** bound only to the
@@ -46,7 +58,11 @@ pake-ssh connect 4321-oatmeal-falcon-velvet   # on the helper's machine
    Unix-socket `ProxyCommand` (zero listening TCP ports), or
    `--local-port` if you prefer. When the host advertises its ephemeral
    host key, `--strict-host-key accept-new|yes` pins the inner SSH layer
-   to the PAKE-exchanged key via a temporary `known_hosts` entry.
+   to the key exchanged inside the authenticated envelope.
+
+With `--no-pqc` both peers run the classical protocol instead: a 3-word
+code (~38.8 bits) and SPAKE2 over Curve25519, with the default TLS groups
+and no app-layer AEAD.
 
 ## CLI
 
@@ -54,12 +70,12 @@ pake-ssh connect 4321-oatmeal-falcon-velvet   # on the helper's machine
 pake-ssh serve [--backend auto|system|builtin] [--target ADDR:PORT]
                [--words N] [--ttl SECONDS] [--signaling nostr|wormhole|hybrid]
                [--relay URL]… [--iroh-relay URL] [--no-relay]
-               [--keep-alive] [--json] [--require-consent]
+               [--keep-alive] [--json] [--require-consent] [--no-pqc]
 
 pake-ssh connect <CODE> [--signaling nostr|wormhole|hybrid] [--relay URL]…
                     [--iroh-relay URL] [--no-relay] [--ssh-bin PATH]
                     [--local-port PORT] [--strict-host-key no|accept-new|yes]
-                    [--user NAME] [--ssh-opt OPT]… [-- <SSH_ARGS>…]
+                    [--user NAME] [--ssh-opt OPT]… [--no-pqc] [-- <SSH_ARGS>…]
 ```
 
 Signaling notes: `nostr` uses multiple relays for redundancy; `wormhole`
@@ -126,6 +142,39 @@ connect tab that opens your terminal emulator (`$TERMINAL`,
 * **Inner-layer pinning** — the builtin backend's ephemeral host key is
   advertised inside the authenticated envelope; `--strict-host-key
   yes/accept-new` then verifies ssh's host key against it end-to-end.
+
+### Post-quantum mode (default)
+
+Post-quantum cryptography is the default. `--no-pqc` selects protocol v1,
+which is **not** post-quantum safe: a 3-word code has ~38.8 bits of entropy,
+and SPAKE2, X25519 TLS and every signature in that protocol are classical, so
+a quantum computer breaks the group problems and can then test the short
+code offline. `--no-pqc` exists only for compatibility with a peer that
+cannot run the default protocol; both peers must use the same mode.
+
+```bash
+pake-ssh serve                 # default: prints a 10-word code (~142 bits)
+pake-ssh connect <10-word-code>
+pake-ssh serve --no-pqc        # opt-out: classical 3-word code
+pake-ssh connect <3-word-code> --no-pqc
+```
+
+| Layer | Default (v2) | `--no-pqc` (v1) |
+| :--- | :--- | :--- |
+| Authentication / key exchange | **ML-KEM-768 + 256-bit PSK** from a ≥10-word code | SPAKE2 over Curve25519, 3-word code |
+| Session keys, envelopes | HKDF/HMAC-SHA256, ChaCha20-Poly1305 (PQ-safe) | same |
+| `iroh` QUIC and relay TLS | **TLS 1.3 only, `X25519MLKEM768` only** | X25519 / P-256 (ring) |
+| Signaling WebSocket TLS | **TLS 1.3 only, `X25519MLKEM768` only** | X25519 / P-256 (ring) |
+| Data channel | QUIC **plus an app-layer ChaCha20-Poly1305** keyed by the v2 handshake | QUIC only |
+| SSH key exchange / cipher | pinned to `mlkem768x25519-sha256` + `chacha20-poly1305` | library defaults |
+
+The default fails closed: a relay or `ssh` that cannot negotiate the pinned
+algorithms, a code with fewer than 10 words (exit 2), or a peer running the
+other protocol version (v2 endpoints use a separate ALPN) never results in a
+downgraded session. `--words` below 10 requires `--no-pqc`.
+
+The 10-word code is longer to read aloud; the GUI shows it with copy and
+"New Code" buttons, and a QR/code-file hand-off works just as well.
 
 ### Deviations from the spec (documented)
 

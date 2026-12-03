@@ -16,9 +16,7 @@
 use crate::error::{AppError, Result as AppResult};
 use portable_pty::{Child, CommandBuilder, MasterPty, PtySize};
 use russh::keys::{Algorithm, HashAlg, PrivateKey};
-use russh::server::{
-    Auth, ChannelOpenHandle, Config as SshConfig, Handle, Handler, Msg, Session,
-};
+use russh::server::{Auth, ChannelOpenHandle, Config as SshConfig, Handle, Handler, Msg, Session};
 use russh::{Channel, ChannelId, Error as SshError};
 use std::io::{Read, Write as IoWrite};
 use std::sync::{Arc, Mutex as StdMutex};
@@ -91,8 +89,9 @@ pub async fn run(
     stream: impl AsyncRead + AsyncWrite + Unpin + Send + 'static,
     username: &str,
     host_key: PrivateKey,
+    pqc_only: bool,
 ) -> AppResult<()> {
-    let config = SshConfig {
+    let mut config = SshConfig {
         keys: vec![host_key],
         // Zero-friction: the "none" probe OpenSSH sends first is accepted
         // because the transport is already PAKE-authenticated.
@@ -101,6 +100,21 @@ pub async fn run(
         inactivity_timeout: None,
         ..Default::default()
     };
+    if pqc_only {
+        // No classical key exchange or non-AEAD cipher may be negotiated.
+        // The host key stays Ed25519 (russh/ssh-key have no ML-DSA yet);
+        // v2 authenticates the channel with ML-KEM + PSK and the app-layer
+        // AEAD, so that signature is not the trust anchor.
+        config.preferred = russh::Preferred {
+            kex: std::borrow::Cow::Borrowed(&[russh::kex::MLKEM768X25519_SHA256]),
+            cipher: std::borrow::Cow::Borrowed(&[russh::cipher::CHACHA20_POLY1305]),
+            mac: std::borrow::Cow::Borrowed(&[
+                russh::mac::HMAC_SHA256_ETM,
+                russh::mac::HMAC_SHA512_ETM,
+            ]),
+            ..Default::default()
+        };
+    }
     let mut server = BuiltinServer {
         username: username.to_string(),
     };
@@ -108,9 +122,15 @@ pub async fn run(
     let running = russh::server::run_stream(Arc::new(config), stream, handler)
         .await
         .map_err(|e| AppError::Runtime(format!("builtin ssh server: {e}")))?;
-    running
-        .await
-        .map_err(|e| AppError::Runtime(format!("builtin ssh session: {e}")))
+    match running.await {
+        Ok(()) => Ok(()),
+        // OpenSSH clients frequently close the transport right after the
+        // last channel ends instead of sending SSH_MSG_DISCONNECT (the
+        // ProxyCommand can be reaped before the final write flushes). A bare
+        // transport EOF is therefore a normal session end, not a failure.
+        Err(SshError::IO(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => Ok(()),
+        Err(e) => Err(AppError::Runtime(format!("builtin ssh session: {e}"))),
+    }
 }
 
 /// The user's default login shell (`$SHELL`, sane fallbacks).
@@ -326,7 +346,8 @@ impl SessionHandler {
                 pixel_height: 0,
             })
             .map_err(perr)?;
-        let mut child: Box<dyn Child + Send + Sync> = pair.slave.spawn_command(cmd.clone()).map_err(perr)?;
+        let mut child: Box<dyn Child + Send + Sync> =
+            pair.slave.spawn_command(cmd.clone()).map_err(perr)?;
         drop(pair.slave);
         let reader = pair.master.try_clone_reader().map_err(perr)?;
         let writer = pair.master.take_writer().map_err(perr)?;
@@ -353,10 +374,7 @@ impl SessionHandler {
         // child exit watcher → SSH exit-status
         let (exit_tx, exit_rx) = oneshot::channel::<u32>();
         std::thread::spawn(move || {
-            let code = child
-                .wait()
-                .map(|status| status.exit_code())
-                .unwrap_or(1);
+            let code = child.wait().map(|status| status.exit_code()).unwrap_or(1);
             let _ = exit_tx.send(code as u32);
         });
 
@@ -448,7 +466,9 @@ impl SessionHandler {
                     match stderr.read(&mut buf).await {
                         Ok(0) | Err(_) => break,
                         Ok(n) => {
-                            let _ = err_handle.extended_data(channel, 1, buf[..n].to_vec()).await;
+                            let _ = err_handle
+                                .extended_data(channel, 1, buf[..n].to_vec())
+                                .await;
                         }
                     }
                 }
@@ -458,9 +478,7 @@ impl SessionHandler {
         let handle = handle;
         tokio::spawn(async move {
             let status = child.wait().await;
-            let code = status
-                .map(|s| s.code().unwrap_or(1))
-                .unwrap_or(1);
+            let code = status.map(|s| s.code().unwrap_or(1)).unwrap_or(1);
             let _ = handle.exit_status_request(channel, code as u32).await;
             let _ = handle.eof(channel).await;
             let _ = handle.close(channel).await;

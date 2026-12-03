@@ -45,15 +45,14 @@ struct NostrEvent {
 
 /// Compute the NIP-01 event id: SHA-256 over the compact JSON
 /// `[0, pubkey, created_at, kind, tags, content]`.
-fn event_id(pubkey: &str, created_at: u64, kind: u64, tags: &[Vec<String>], content: &str) -> [u8; 32] {
-    let canonical = serde_json::json!([
-        0,
-        pubkey,
-        created_at,
-        kind,
-        tags,
-        content,
-    ]);
+fn event_id(
+    pubkey: &str,
+    created_at: u64,
+    kind: u64,
+    tags: &[Vec<String>],
+    content: &str,
+) -> [u8; 32] {
+    let canonical = serde_json::json!([0, pubkey, created_at, kind, tags, content,]);
     let canonical = serde_json::to_string(&canonical).expect("canonical JSON is valid");
     let mut h = Sha256::new();
     h.update(canonical.as_bytes());
@@ -108,7 +107,13 @@ impl NostrEvent {
             _ => return false,
         };
         // id must commit to all wire fields.
-        let want = event_id(&self.pubkey, self.created_at, self.kind, &self.tags, &self.content);
+        let want = event_id(
+            &self.pubkey,
+            self.created_at,
+            self.kind,
+            &self.tags,
+            &self.content,
+        );
         if want != id[..] {
             return false;
         }
@@ -158,6 +163,9 @@ struct Inner {
     /// Close signal for all relay tasks.
     close_tx: watch::Sender<bool>,
     sub_id: String,
+    /// Unless `--no-pqc` is set: restrict the relay WebSocket TLS to the
+    /// X25519MLKEM768 group and TLS 1.3.
+    pqc_only: bool,
 }
 
 fn unix_now() -> u64 {
@@ -176,22 +184,30 @@ pub struct NostrSignaling {
 /// Factory building [`NostrSignaling`] handles for a set of relay URLs.
 pub struct NostrFactory {
     pub relay_urls: Vec<String>,
+    pub pqc_only: bool,
 }
 
 impl NostrFactory {
-    pub fn new(relay_urls: Vec<String>) -> Self {
-        NostrFactory { relay_urls }
+    pub fn new(relay_urls: Vec<String>, pqc_only: bool) -> Self {
+        NostrFactory {
+            relay_urls,
+            pqc_only,
+        }
     }
 }
 
 impl crate::signaling::SignalingFactory for NostrFactory {
     fn make(&self, slot: u16) -> Box<dyn Signaling> {
-        Box::new(NostrSignaling::new(self.relay_urls.clone(), slot))
+        Box::new(NostrSignaling::new(
+            self.relay_urls.clone(),
+            slot,
+            self.pqc_only,
+        ))
     }
 }
 
 impl NostrSignaling {
-    pub fn new(relay_urls: Vec<String>, slot: u16) -> Self {
+    pub fn new(relay_urls: Vec<String>, slot: u16, pqc_only: bool) -> Self {
         let room_tags: Vec<String> = crate::signaling::candidate_room_tags(slot);
         let keypair = Keypair::from_secret_key(&random_seckey());
         let (incoming_tx, rx) = unbounded_channel::<super::ReceivedMsg>();
@@ -210,6 +226,7 @@ impl NostrSignaling {
             seen: Mutex::new(HashSet::new()),
             close_tx,
             sub_id,
+            pqc_only,
         });
 
         for url in relay_urls {
@@ -224,10 +241,7 @@ impl NostrSignaling {
 }
 
 impl Signaling for NostrSignaling {
-    fn publish(
-        &self,
-        content: &str,
-    ) -> futures_util::future::BoxFuture<'_, Result<()>> {
+    fn publish(&self, content: &str) -> futures_util::future::BoxFuture<'_, Result<()>> {
         let event = NostrEvent::create(
             &self.inner.keypair,
             vec![vec!["t".to_string(), self.inner.current_tag.clone()]],
@@ -290,9 +304,7 @@ impl Signaling for NostrSignaling {
         })
     }
 
-    fn recv(
-        &mut self,
-    ) -> futures_util::future::BoxFuture<'_, Option<super::ReceivedMsg>> {
+    fn recv(&mut self) -> futures_util::future::BoxFuture<'_, Option<super::ReceivedMsg>> {
         Box::pin(async move { self.rx.recv().await })
     }
 
@@ -304,9 +316,7 @@ impl Signaling for NostrSignaling {
             }
             match tokio::time::timeout(timeout, live.wait_for(|live| *live > 0)).await {
                 Ok(Ok(_)) => Ok(()),
-                Ok(Err(_)) => Err(AppError::Signaling(
-                    "all signaling relays went away".into(),
-                )),
+                Ok(Err(_)) => Err(AppError::Signaling("all signaling relays went away".into())),
                 Err(_) => Err(AppError::Signaling(format!(
                     "could not reach any signaling relay within {}s",
                     timeout.as_secs()
@@ -331,9 +341,9 @@ async fn relay_task(url: String, inner: Arc<Inner>, cmd_rx: UnboundedReceiver<Re
     let mut backoff = Duration::from_secs(1);
     let (ws_stream, _resp) = loop {
         if Instant::now() >= deadline {
-                    return;
+            return;
         }
-        match connect_relay(&url).await {
+        match connect_relay(&url, inner.pqc_only).await {
             Ok(ws) => break ws,
             Err(_) => {
                 tokio::time::sleep(backoff).await;
@@ -424,7 +434,10 @@ fn handle_relay_text(inner: &Arc<Inner>, pending_id: &mut Option<String>, text: 
     };
     match arr[0].as_str() {
         Some("EVENT") => {
-            let Some(event) = arr.get(2).and_then(|e| serde_json::from_value::<NostrEvent>(e.clone()).ok()) else {
+            let Some(event) = arr
+                .get(2)
+                .and_then(|e| serde_json::from_value::<NostrEvent>(e.clone()).ok())
+            else {
                 return;
             };
             if !event.verify(&inner.room_tags) {
@@ -460,11 +473,10 @@ fn handle_relay_text(inner: &Arc<Inner>, pending_id: &mut Option<String>, text: 
 
 async fn connect_relay(
     url: &str,
+    pqc_only: bool,
 ) -> std::result::Result<
     (
-        tokio_tungstenite::WebSocketStream<
-            tokio_tungstenite::MaybeTlsStream<TokioTcpStream>,
-        >,
+        tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<TokioTcpStream>>,
         tokio_tungstenite::tungstenite::http::Response<Option<Vec<u8>>>,
     ),
     String,
@@ -477,22 +489,10 @@ async fn connect_relay(
         "User-Agent",
         "pake-ssh/0.1".parse().expect("valid header value"),
     );
-    let connector = tls_connector().map_err(|e| format!("tls setup: {e}"))?;
+    let config = crate::pqc::client_config(pqc_only).map_err(|e| format!("tls setup: {e}"))?;
+    let connector = Connector::Rustls(config);
     let (ws, resp) = connect_async_tls_with_config(request, None, false, Some(connector))
         .await
         .map_err(|e| e.to_string())?;
     Ok((ws, resp))
 }
-
-fn tls_connector() -> Result<Connector> {
-    let provider = std::sync::Arc::new(rustls::crypto::ring::default_provider());
-    let mut roots = rustls::RootCertStore::empty();
-    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    let config = rustls::ClientConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
-        .map_err(|e| AppError::Runtime(format!("tls setup: {e}")))?
-        .with_root_certificates(roots)
-        .with_no_client_auth();
-    Ok(Connector::Rustls(std::sync::Arc::new(config)))
-}
-

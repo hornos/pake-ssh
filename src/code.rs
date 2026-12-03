@@ -10,7 +10,11 @@ use crate::wordlist;
 use std::fmt;
 
 pub const MIN_WORDS: usize = 3;
-pub const MAX_WORDS: usize = 8;
+pub const MAX_WORDS: usize = 12;
+/// Minimum word count for post-quantum mode (protocol v2, the default). Ten
+/// EFF words carry
+/// ~129.2 bits, plus ~13.1 bits from the slot id, so the PSK has ≥128 bits.
+pub const PQC_MIN_WORDS: usize = 10;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PakeCode {
@@ -53,7 +57,9 @@ impl PakeCode {
             .parse()
             .map_err(|_| AppError::Usage(format!("invalid slot id `{slot_str}` in PAKE code")))?;
         if !(1..=9999).contains(&slot) {
-            return Err(AppError::Usage(format!("slot id `{slot}` out of range 1-9999")));
+            return Err(AppError::Usage(format!(
+                "slot id `{slot}` out of range 1-9999"
+            )));
         }
 
         let word_strs = &parts[1..];
@@ -84,9 +90,31 @@ impl PakeCode {
     }
 
     /// The canonical lowercase code string, used directly as the SPAKE2
-    /// password (spec §5.3: `P = utf8(lowercase(trim(pake_code)))`).
+    /// password (spec §5.3: `P = utf8(lowercase(trim(pake_code)))`) or as the
+    /// PSK input in protocol v2.
     pub fn password(&self) -> Vec<u8> {
         self.to_string().into_bytes()
+    }
+
+    /// Reject codes that are too short to be post-quantum keys. v2 derives
+    /// its PSK from this string, so <128 bits is a guessable password, not a
+    /// key. This is a hard usage error (exit code 2).
+    pub fn require_pq(&self) -> Result<()> {
+        if self.words.len() < PQC_MIN_WORDS {
+            return Err(AppError::Usage(format!(
+                "post-quantum mode needs at least {PQC_MIN_WORDS} EFF words (got {}); \
+                 pass --no-pqc for a shorter code that is NOT post-quantum safe",
+                self.words.len()
+            )));
+        }
+        Ok(())
+    }
+
+    /// Total entropy of the code in bits (slot + words).
+    pub fn entropy_bits(&self) -> f64 {
+        let word_bits = self.words.len() as f64 * (7776.0f64).log2();
+        let slot_bits = (9000.0f64).log2();
+        word_bits + slot_bits
     }
 }
 
@@ -102,7 +130,7 @@ mod tests {
 
     #[test]
     fn generate_and_roundtrip() {
-        for n in 3..=8 {
+        for n in MIN_WORDS..=MAX_WORDS {
             let code = PakeCode::generate(n).unwrap();
             assert!((1000..=9999).contains(&code.slot));
             assert_eq!(code.words.len(), n);
@@ -138,5 +166,24 @@ mod tests {
         // 3 words from a 7776-word list ≈ 38.77 bits.
         let bits = 3.0 * (7776.0f64).log2();
         assert!((bits - 38.77).abs() < 0.01);
+    }
+
+    #[test]
+    fn pq_mode_requires_ten_words() {
+        let short = PakeCode::generate(9).unwrap();
+        let err = short.require_pq().unwrap_err();
+        assert_eq!(err.exit_code(), 2);
+        let ok = PakeCode::generate(PQC_MIN_WORDS).unwrap();
+        ok.require_pq().unwrap();
+        assert!(ok.entropy_bits() >= 128.0);
+        assert!(PakeCode::generate(MAX_WORDS).unwrap().require_pq().is_ok());
+    }
+
+    #[test]
+    fn rejects_more_than_twelve_words() {
+        let mut parts = vec!["4321".to_string()];
+        parts.extend((0..13).map(|_| wordlist::random_word().to_string()));
+        let err = PakeCode::parse(&parts.join("-")).unwrap_err();
+        assert_eq!(err.exit_code(), 2);
     }
 }

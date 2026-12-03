@@ -12,7 +12,7 @@
 use pake_ssh::backend::BackendMode;
 use pake_ssh::code::PakeCode;
 use pake_ssh::error::AppError;
-use pake_ssh::session::{serve, connect, ConnectOpts, ServeOpts, StrictHostKey};
+use pake_ssh::session::{connect, serve, ConnectOpts, ServeOpts, StrictHostKey};
 use pake_ssh::signaling::mock::MockNetwork;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -95,6 +95,7 @@ exit 0
         backend: BackendMode::System,
         target: sshd_addr,
         words: 3,
+        pqc_only: false,
         ttl: Duration::from_secs(30),
         no_relay: true,
         iroh_relay: None,
@@ -110,6 +111,7 @@ exit 0
         code: code.to_string(),
         no_relay: true,
         iroh_relay: None,
+        pqc_only: false,
         ssh_bin: script.to_string_lossy().into_owned(),
         local_port,
         strict_host_key: StrictHostKey::No,
@@ -122,12 +124,11 @@ exit 0
     let connect_fut = connect(&connect_opts, &net.connect);
 
     // Both peers must finish cleanly within the TTL.
-    let (serve_res, connect_res) =
-        tokio::time::timeout(Duration::from_secs(60), async {
-            tokio::join!(serve_fut, connect_fut)
-        })
-        .await
-        .expect("session completed within 60s");
+    let (serve_res, connect_res) = tokio::time::timeout(Duration::from_secs(60), async {
+        tokio::join!(serve_fut, connect_fut)
+    })
+    .await
+    .expect("session completed within 60s");
     connect_res.expect("connect failed");
     serve_res.expect("serve failed");
 
@@ -142,13 +143,182 @@ exit 0
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn end_to_end_session_in_pqc_only_mode() {
+    // Protocol v2: ML-KEM-768 + PSK handshake, PQ-pinned iroh TLS, and the
+    // app-layer AEAD over QUIC — exercised end to end over loopback.
+    let code = PakeCode::generate(pake_ssh::code::PQC_MIN_WORDS).unwrap();
+
+    let sshd = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let sshd_addr = sshd.local_addr().unwrap();
+    let got_payload = Arc::new(AtomicBool::new(false));
+    let echo_seen = got_payload.clone();
+    let sshd_task = tokio::spawn(async move {
+        while let Ok((mut s, _)) = sshd.accept().await {
+            let echo_seen = echo_seen.clone();
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                loop {
+                    match s.read(&mut buf).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            if s.write_all(&buf[..n]).await.is_err() {
+                                break;
+                            }
+                            if &buf[..n] == PAYLOAD {
+                                echo_seen.store(true, Ordering::SeqCst);
+                            }
+                        }
+                    }
+                }
+            });
+        }
+    });
+
+    let probe = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let local_port = probe.local_addr().unwrap().port();
+    drop(probe);
+
+    // The fake ssh ignores the pinned `-o` options and only looks for `-p`.
+    let script = std::env::temp_dir().join("pake-ssh-fake-ssh-pq.sh");
+    std::fs::write(
+        &script,
+        format!(
+            r#"#!/bin/bash
+set -eu
+if [ "${{1:-}}" = "-Q" ]; then
+  case "$2" in
+    kex) echo mlkem768x25519-sha256 ;;
+    cipher) echo chacha20-poly1305@openssh.com ;;
+    mac) echo hmac-sha2-256-etm@openssh.com ;;
+  esac
+  exit 0
+fi
+PORT=""
+prev=""
+for a in "$@"; do
+  if [ "$prev" = "-p" ]; then PORT="$a"; fi
+  prev="$a"
+done
+exec 3<>/dev/tcp/127.0.0.1/"$PORT"
+printf '%s' "{payload}" >&3
+timeout 10 head -c {len} <&3 > /dev/null 2> /dev/null || true
+exit 0
+"#,
+            payload = String::from_utf8_lossy(PAYLOAD),
+            len = PAYLOAD.len()
+        ),
+    )
+    .unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let net = MockNetwork::new();
+    let serve_opts = ServeOpts {
+        backend: BackendMode::System,
+        target: sshd_addr,
+        words: pake_ssh::code::PQC_MIN_WORDS,
+        pqc_only: true,
+        ttl: Duration::from_secs(30),
+        no_relay: true,
+        iroh_relay: None,
+        keep_alive: false,
+        json: false,
+        require_consent: false,
+        fixed_code: Some(code.clone()),
+        event_tx: None,
+        consent_tx: None,
+    };
+    let connect_opts = ConnectOpts {
+        code: code.to_string(),
+        pqc_only: true,
+        no_relay: true,
+        iroh_relay: None,
+        ssh_bin: script.to_string_lossy().into_owned(),
+        local_port,
+        strict_host_key: StrictHostKey::No,
+        user: Some("testuser".into()),
+        ssh_opts: Vec::new(),
+        ssh_args: Vec::new(),
+    };
+
+    let serve_fut = serve(&serve_opts, &net.serve);
+    let connect_fut = connect(&connect_opts, &net.connect);
+    let (serve_res, connect_res) = tokio::time::timeout(Duration::from_secs(60), async {
+        tokio::join!(serve_fut, connect_fut)
+    })
+    .await
+    .expect("pq session completed within 60s");
+    connect_res.expect("pq connect failed");
+    serve_res.expect("pq serve failed");
+    assert!(
+        got_payload.load(Ordering::SeqCst),
+        "fake sshd never saw the pq payload"
+    );
+
+    sshd_task.abort();
+    let _ = std::fs::remove_file(&script);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pqc_only_rejects_a_short_code_before_any_network_io() {
+    let net = MockNetwork::new();
+    let short = PakeCode::generate(3).unwrap();
+    // Backend resolution happens before the code check; use a live target.
+    let target = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    let err = serve(
+        &ServeOpts {
+            backend: BackendMode::System,
+            target,
+            words: 3,
+            pqc_only: true,
+            ttl: Duration::from_secs(5),
+            no_relay: true,
+            iroh_relay: None,
+            keep_alive: false,
+            json: false,
+            require_consent: false,
+            fixed_code: Some(short.clone()),
+            event_tx: None,
+            consent_tx: None,
+        },
+        &net.serve,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.exit_code(), 2);
+
+    let err = connect(
+        &ConnectOpts {
+            code: short.to_string(),
+            pqc_only: true,
+            no_relay: true,
+            iroh_relay: None,
+            ssh_bin: "/bin/true".into(),
+            local_port: 0,
+            strict_host_key: StrictHostKey::No,
+            user: None,
+            ssh_opts: Vec::new(),
+            ssh_args: Vec::new(),
+        },
+        &net.connect,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.exit_code(), 2);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn wrong_code_is_auth_failure_exit_4() {
     // A typo'd code must fail key confirmation with exit code 4 (spec §4.4)
     // instead of silently connecting.
     let sshd = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let sshd_addr = sshd.local_addr().unwrap();
-    let _ = tokio::spawn(async move {
-        // accept-and-forget: never actually needed for the failed handshake
+    // accept-and-forget: never actually needed for the failed handshake
+    tokio::spawn(async move {
         while let Ok((s, _)) = sshd.accept().await {
             drop(s);
         }
@@ -160,6 +330,7 @@ async fn wrong_code_is_auth_failure_exit_4() {
         backend: BackendMode::System,
         target: sshd_addr,
         words: 3,
+        pqc_only: false,
         ttl: Duration::from_secs(20),
         no_relay: true,
         iroh_relay: None,
@@ -176,6 +347,7 @@ async fn wrong_code_is_auth_failure_exit_4() {
         code: "7777-acorn-panda-velvet".into(),
         no_relay: true,
         iroh_relay: None,
+        pqc_only: false,
         ssh_bin: "/bin/true".into(),
         local_port: 0,
         strict_host_key: StrictHostKey::No,
@@ -186,12 +358,11 @@ async fn wrong_code_is_auth_failure_exit_4() {
 
     let serve_fut = serve(&serve_opts, &net.serve);
     let connect_fut = connect(&connect_opts, &net.connect);
-    let (serve_res, connect_res) =
-        tokio::time::timeout(Duration::from_secs(60), async {
-            tokio::join!(serve_fut, connect_fut)
-        })
-        .await
-        .expect("handshake attempt finished");
+    let (serve_res, connect_res) = tokio::time::timeout(Duration::from_secs(60), async {
+        tokio::join!(serve_fut, connect_fut)
+    })
+    .await
+    .expect("handshake attempt finished");
 
     // The client learns nothing from a rejected handshake — PAKE secrecy
     // means it can only see the host never answering (exit 3 after trying
@@ -229,6 +400,7 @@ async fn builtin_backend_real_ssh_exec() {
         backend: BackendMode::Builtin,
         target: "127.0.0.1:22".parse().unwrap(),
         words: 3,
+        pqc_only: false,
         ttl: Duration::from_secs(60),
         no_relay: true,
         iroh_relay: None,
@@ -243,6 +415,7 @@ async fn builtin_backend_real_ssh_exec() {
         code: code.to_string(),
         no_relay: true,
         iroh_relay: None,
+        pqc_only: false,
         // The real OpenSSH client, unmodified.
         ssh_bin: "ssh".into(),
         local_port: 0,
@@ -251,7 +424,10 @@ async fn builtin_backend_real_ssh_exec() {
         ssh_opts: Vec::new(),
         // NOTE: ssh flattens the remote command argv with spaces, so it
         // must survive remote re-parsing without extra quoting.
-        ssh_args: vec!["printf".into(), format!("builtin-exec-ok > {}", marker.display())],
+        ssh_args: vec![
+            "printf".into(),
+            format!("builtin-exec-ok > {}", marker.display()),
+        ],
     };
 
     let serve_fut = serve(&serve_opts, &net.serve);
@@ -286,6 +462,7 @@ async fn builtin_backend_real_ssh_pty_exec() {
         backend: BackendMode::Builtin,
         target: "127.0.0.1:22".parse().unwrap(),
         words: 3,
+        pqc_only: false,
         ttl: Duration::from_secs(60),
         no_relay: true,
         iroh_relay: None,
@@ -300,12 +477,16 @@ async fn builtin_backend_real_ssh_pty_exec() {
         code: code.to_string(),
         no_relay: true,
         iroh_relay: None,
+        pqc_only: false,
         ssh_bin: "ssh".into(),
         local_port: 0,
         strict_host_key: StrictHostKey::Yes,
         user: None,
         ssh_opts: vec!["-tt".into()],
-        ssh_args: vec!["printf".into(), format!("builtin-pty-ok > {}", marker.display())],
+        ssh_args: vec![
+            "printf".into(),
+            format!("builtin-pty-ok > {}", marker.display()),
+        ],
     };
 
     let serve_fut = serve(&serve_opts, &net.serve);

@@ -36,9 +36,9 @@ fn tcp_open(addr: SocketAddr) -> bool {
 
 /// Parse `--target` and resolve the backend per the requested mode.
 pub fn resolve(mode: BackendMode, target: &str) -> Result<Backend> {
-    let addr: SocketAddr = target.parse().map_err(|_| {
-        AppError::Usage(format!("--target `{target}` is not a valid ADDR:PORT"))
-    })?;
+    let addr: SocketAddr = target
+        .parse()
+        .map_err(|_| AppError::Usage(format!("--target `{target}` is not a valid ADDR:PORT")))?;
     match mode {
         BackendMode::System => {
             if tcp_open(addr) {

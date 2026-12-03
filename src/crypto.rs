@@ -38,6 +38,11 @@ pub struct SessionKeys {
     pub k_sig_aead: Key32,
     /// Pre-shared secret binding the iroh QUIC session to the PAKE exchange.
     pub k_quic_psk: Key32,
+    /// Protocol v2 app-layer AEAD key for `connect` → `serve` frames.
+    /// Derived in v1 too (unused) so the key schedule shape is uniform.
+    pub k_app_c2s: Key32,
+    /// Protocol v2 app-layer AEAD key for `serve` → `connect` frames.
+    pub k_app_s2c: Key32,
 }
 
 impl Drop for SessionKeys {
@@ -48,6 +53,8 @@ impl Drop for SessionKeys {
             &mut self.k_confirm_serve,
             &mut self.k_sig_aead,
             &mut self.k_quic_psk,
+            &mut self.k_app_c2s,
+            &mut self.k_app_s2c,
         ] {
             k.fill(0);
         }
@@ -89,7 +96,8 @@ pub fn derive_session_keys(
     let hk = Hkdf::<Sha256>::new(Some(&salt), &ikm);
     let expand = |info: &[u8]| -> Key32 {
         let mut k = [0u8; KEY_LEN];
-        hk.expand(info, &mut k).expect("32-byte HKDF output is valid");
+        hk.expand(info, &mut k)
+            .expect("32-byte HKDF output is valid");
         k
     };
     SessionKeys {
@@ -97,12 +105,95 @@ pub fn derive_session_keys(
         k_confirm_serve: expand(b"pake-ssh/k/confirm-serve/v1"),
         k_sig_aead: expand(b"pake-ssh/k/sig-aead/v1"),
         k_quic_psk: expand(b"pake-ssh/k/quic-psk/v1"),
+        k_app_c2s: expand(b"pake-ssh/k/app-c2s/v1"),
+        k_app_s2c: expand(b"pake-ssh/k/app-s2c/v1"),
     }
 }
 
+/// Protocol v2 transcript hash: both nonces plus the ML-KEM encapsulation
+/// key and ciphertext. Binds the PSK-authenticated KEM exchange to every
+/// message that follows.
+pub fn pq_transcript_hash(
+    serve_nonce: &Nonce128,
+    ek: &[u8],
+    connect_nonce: &Nonce128,
+    ct: &[u8],
+) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update(b"pake-ssh/transcript/v2");
+    h.update(serve_nonce);
+    h.update(ek);
+    h.update(connect_nonce);
+    h.update(ct);
+    h.finalize().into()
+}
+
+/// Expand the human code into a fixed 256-bit PSK. The code must carry at
+/// least 128 bits of entropy in v2 (≥10 EFF words), which makes the PSK a
+/// real key rather than a guessable password.
+pub fn derive_pq_psk(password: &[u8]) -> Key32 {
+    let hk = Hkdf::<Sha256>::new(Some(b"pake-ssh/psk-salt/v2"), password);
+    let mut out = [0u8; KEY_LEN];
+    hk.expand(b"pake-ssh/psk/v2", &mut out)
+        .expect("32-byte HKDF output is valid");
+    out
+}
+
+/// Derive the v2 session keys from the ML-KEM shared secret, the PSK and the
+/// full transcript. Symmetric security is ~128 bits under Grover because all
+/// keys are 256-bit and the PSK has ≥128 bits of entropy.
+pub fn derive_pq_session_keys(
+    mlkem_shared: &[u8],
+    password: &[u8],
+    serve_nonce: &Nonce128,
+    connect_nonce: &Nonce128,
+    transcript: &[u8; 32],
+) -> SessionKeys {
+    let psk = derive_pq_psk(password);
+    let mut salt = Vec::with_capacity(32);
+    salt.extend_from_slice(serve_nonce);
+    salt.extend_from_slice(connect_nonce);
+    let mut ikm = Vec::with_capacity(32 + mlkem_shared.len() + 32);
+    ikm.extend_from_slice(&psk);
+    ikm.extend_from_slice(mlkem_shared);
+    ikm.extend_from_slice(transcript);
+
+    let hk = Hkdf::<Sha256>::new(Some(&salt), &ikm);
+    let expand = |info: &[u8]| -> Key32 {
+        let mut k = [0u8; KEY_LEN];
+        hk.expand(info, &mut k)
+            .expect("32-byte HKDF output is valid");
+        k
+    };
+    SessionKeys {
+        k_confirm_connect: expand(b"pake-ssh/k/confirm-connect/v2"),
+        k_confirm_serve: expand(b"pake-ssh/k/confirm-serve/v2"),
+        k_sig_aead: expand(b"pake-ssh/k/sig-aead/v2"),
+        k_quic_psk: expand(b"pake-ssh/k/quic-psk/v2"),
+        k_app_c2s: expand(b"pake-ssh/k/app-c2s/v2"),
+        k_app_s2c: expand(b"pake-ssh/k/app-s2c/v2"),
+    }
+}
+
+/// Protocol v2 key-confirmation MAC from `connect` (Msg2), bound to the
+/// ML-KEM transcript.
+pub fn mac_connect_pq(keys: &SessionKeys, transcript: &[u8; 32]) -> [u8; 32] {
+    hmac_sha256(
+        &keys.k_confirm_connect,
+        &[b"pake-ssh/mac-connect/v2", transcript],
+    )
+}
+
+/// Protocol v2 key-confirmation MAC from `serve` (Msg3).
+pub fn mac_serve_pq(keys: &SessionKeys, mac_connect: &[u8]) -> [u8; 32] {
+    hmac_sha256(
+        &keys.k_confirm_serve,
+        &[b"pake-ssh/mac-serve/v2", mac_connect],
+    )
+}
+
 fn hmac_sha256(key: &[u8], parts: &[&[u8]]) -> [u8; 32] {
-    let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(key)
-        .expect("HMAC accepts any key length");
+    let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(key).expect("HMAC accepts any key length");
     for p in parts {
         mac.update(p);
     }
@@ -120,7 +211,13 @@ pub fn mac_connect(
 ) -> [u8; 32] {
     hmac_sha256(
         &keys.k_confirm_connect,
-        &[b"pake-ssh/mac-connect/v1", serve_nonce, x_star, connect_nonce, y_star],
+        &[
+            b"pake-ssh/mac-connect/v1",
+            serve_nonce,
+            x_star,
+            connect_nonce,
+            y_star,
+        ],
     )
 }
 
@@ -210,10 +307,16 @@ mod tests {
         const ID_B: &[u8] = b"pake-ssh/serve/v1";
         let code = b"4321-amber-falcon-velvet";
 
-        let (serve_state, x_star) =
-            Spake2::<Ed25519Group>::start_b(&Password::new(code), &Identity::new(ID_A), &Identity::new(ID_B));
-        let (connect_state, y_star) =
-            Spake2::<Ed25519Group>::start_a(&Password::new(code), &Identity::new(ID_A), &Identity::new(ID_B));
+        let (serve_state, x_star) = Spake2::<Ed25519Group>::start_b(
+            &Password::new(code),
+            &Identity::new(ID_A),
+            &Identity::new(ID_B),
+        );
+        let (connect_state, y_star) = Spake2::<Ed25519Group>::start_a(
+            &Password::new(code),
+            &Identity::new(ID_A),
+            &Identity::new(ID_B),
+        );
 
         let k_serve = serve_state.finish(&y_star).unwrap();
         let k_conn = connect_state.finish(&x_star).unwrap();
@@ -225,7 +328,10 @@ mod tests {
         let keys_c = derive_session_keys(&k_conn, &n1, &n2, &x_star, &y_star);
         assert_eq!(keys_s.k_quic_psk, keys_c.k_quic_psk);
         let mac_c = mac_connect(&keys_c, &n1, &x_star, &n2, &y_star);
-        assert!(ct_eq(&mac_c, &mac_connect(&keys_s, &n1, &x_star, &n2, &y_star)));
+        assert!(ct_eq(
+            &mac_c,
+            &mac_connect(&keys_s, &n1, &x_star, &n2, &y_star)
+        ));
         let mac_s = mac_serve(&keys_s, &mac_c);
         assert!(ct_eq(&mac_s, &mac_serve(&keys_c, &mac_c)));
 
@@ -236,7 +342,10 @@ mod tests {
             br#"{"username":"alice"}"#.to_vec()
         );
         // stream binding token agrees on both sides
-        assert_eq!(stream_bind_token(&keys_s.k_quic_psk), stream_bind_token(&keys_c.k_quic_psk));
+        assert_eq!(
+            stream_bind_token(&keys_s.k_quic_psk),
+            stream_bind_token(&keys_c.k_quic_psk)
+        );
     }
 
     #[test]
@@ -265,7 +374,10 @@ mod tests {
         let keys_s = derive_session_keys(&k_serve, &n1, &n2, &x_star, &y_star);
         let keys_c = derive_session_keys(&k_conn, &n1, &n2, &x_star, &y_star);
         let mac_c = mac_connect(&keys_c, &n1, &x_star, &n2, &y_star);
-        assert!(!ct_eq(&mac_c, &mac_connect(&keys_s, &n1, &x_star, &n2, &y_star)));
+        assert!(!ct_eq(
+            &mac_c,
+            &mac_connect(&keys_s, &n1, &x_star, &n2, &y_star)
+        ));
     }
 
     #[test]
@@ -286,7 +398,7 @@ mod tests {
         let m1 = mac_connect(&k1, &n1, &x, &n2, &y);
         let m2 = mac_connect(&k2, &n1, &x, &n2, &y);
         assert_eq!(m1, m2);
-        let m3 = mac_connect(&k1, &n1, &x, &n2, &vec![3; 33]);
+        let m3 = mac_connect(&k1, &n1, &x, &n2, &[3; 33]);
         assert_ne!(m1, m3);
         assert!(ct_eq(&m1, &m2));
         assert_eq!(mac_serve(&k1, &m1), mac_serve(&k2, &m1));
@@ -296,5 +408,46 @@ mod tests {
     fn stream_bind_token_stable() {
         let k = keys_for(b"psk").k_quic_psk;
         assert_eq!(stream_bind_token(&k), stream_bind_token(&k));
+    }
+
+    #[test]
+    fn pq_mlkem_roundtrip_and_key_schedule() {
+        use ml_kem::kem::{Decapsulate, Encapsulate, Kem};
+        use ml_kem::{KeyExport, MlKem768};
+
+        let (dk, ek) = MlKem768::generate_keypair();
+        let (ct, ss_send) = ek.encapsulate();
+        let ss_recv = dk.decapsulate(&ct);
+        assert_eq!(ss_send.as_slice(), ss_recv.as_slice());
+
+        let code = b"4321-ten-word-code-used-for-pq-tests";
+        let (n1, n2): (Nonce128, Nonce128) = (rand::random(), rand::random());
+        let ek_bytes = ek.to_bytes();
+        let ct_bytes = ct.as_slice();
+        let transcript = pq_transcript_hash(&n1, ek_bytes.as_slice(), &n2, ct_bytes);
+        let keys_a = derive_pq_session_keys(ss_send.as_slice(), code, &n1, &n2, &transcript);
+        let keys_b = derive_pq_session_keys(ss_recv.as_slice(), code, &n1, &n2, &transcript);
+        assert_eq!(keys_a.k_confirm_connect, keys_b.k_confirm_connect);
+        assert_eq!(keys_a.k_app_c2s, keys_b.k_app_c2s);
+        assert_eq!(keys_a.k_app_s2c, keys_b.k_app_s2c);
+        let mac_c = mac_connect_pq(&keys_a, &transcript);
+        assert!(ct_eq(&mac_c, &mac_connect_pq(&keys_b, &transcript)));
+        assert!(ct_eq(
+            &mac_serve_pq(&keys_a, &mac_c),
+            &mac_serve_pq(&keys_b, &mac_c)
+        ));
+        // A different PSK or transcript yields different keys.
+        let wrong =
+            derive_pq_session_keys(ss_send.as_slice(), b"wrong-code", &n1, &n2, &transcript);
+        assert_ne!(keys_a.k_confirm_connect, wrong.k_confirm_connect);
+        let other_transcript = pq_transcript_hash(&n1, ek_bytes.as_slice(), &n2, b"other-ct");
+        let other = derive_pq_session_keys(ss_send.as_slice(), code, &n1, &n2, &other_transcript);
+        assert_ne!(keys_a.k_confirm_connect, other.k_confirm_connect);
+    }
+
+    #[test]
+    fn pq_app_direction_keys_differ() {
+        let keys = keys_for(b"x");
+        assert_ne!(keys.k_app_c2s, keys.k_app_s2c);
     }
 }
