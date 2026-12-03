@@ -9,12 +9,49 @@ use std::time::Duration;
 
 fn main() {
     let cli = Cli::parse();
-    let code = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-        .expect("tokio runtime")
-        .block_on(run(cli));
+    let code = if cli.cmd.is_none() {
+        // GUI mode owns its own Tokio runtime and drops it when the window
+        // closes. It must launch *before* any outer runtime exists: dropping
+        // a Tokio runtime inside another runtime's `block_on` context panics
+        // with "Cannot drop a runtime in a context where blocking is not
+        // allowed" (the outer runtime marks the thread as non-blocking).
+        match launch_gui_mode(cli) {
+            Ok(()) => 0,
+            Err(e) => {
+                eprintln!("pake-ssh: {e}");
+                e.exit_code()
+            }
+        }
+    } else {
+        tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .expect("tokio runtime")
+            .block_on(run(cli))
+    };
     std::process::exit(code);
+}
+
+/// GUI launch happens synchronously, outside every Tokio runtime.
+fn launch_gui_mode(cli: Cli) -> Result<()> {
+    #[cfg(feature = "gui")]
+    {
+        let tab = match cli.tab {
+            Some(pake_ssh::cli::GuiTab::Share) => pake_ssh::gui::GuiTab::Share,
+            Some(pake_ssh::cli::GuiTab::Connect) => pake_ssh::gui::GuiTab::Connect,
+            None => match cli.code {
+                // `pake-ssh --code X` pre-fills the Connect tab.
+                Some(_) => pake_ssh::gui::GuiTab::Connect,
+                None => pake_ssh::gui::GuiTab::Share,
+            },
+        };
+        pake_ssh::gui::launch(cli.code.clone(), tab)
+    }
+    #[cfg(not(feature = "gui"))]
+    {
+        let _ = (cli.tab, cli.code);
+        gui_stub()
+    }
 }
 
 async fn run(cli: Cli) -> i32 {
@@ -28,31 +65,10 @@ async fn run(cli: Cli) -> i32 {
 }
 
 async fn dispatch(cli: Cli) -> Result<()> {
-    // GUI launch (spec §2.1): no subcommand, or explicit --gui/--code.
-    if cli.cmd.is_none() {
-        #[cfg(feature = "gui")]
-        {
-            return pake_ssh::gui::launch(
-                cli.code.clone(),
-                match cli.tab {
-                    Some(pake_ssh::cli::GuiTab::Share) => pake_ssh::gui::GuiTab::Share,
-                    Some(pake_ssh::cli::GuiTab::Connect) => pake_ssh::gui::GuiTab::Connect,
-                    None => match cli.code {
-                        // `pake-ssh --code X` pre-fills the Connect tab.
-                        Some(_) => pake_ssh::gui::GuiTab::Connect,
-                        None => pake_ssh::gui::GuiTab::Share,
-                    },
-                },
-            );
-        }
-        #[cfg(not(feature = "gui"))]
-        {
-            return gui_stub();
-        }
-    }
     match cli.cmd {
-        // covered above; keep the compiler happy
-        None => unreachable!("cli.cmd checked above"),
+        // GUI mode is handled in `main()` before the runtime is built, so
+        // no async task ever owns/drops the GUI's runtime.
+        None => unreachable!("GUI mode is dispatched outside the runtime in main()"),
         Some(Cmd::Serve(args)) => serve_cmd(args).await,
         Some(Cmd::Connect(args)) => connect_cmd(args).await,
         Some(Cmd::Proxy(args)) => pake_ssh::proxy::run(&args.unix),

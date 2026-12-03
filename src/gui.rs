@@ -321,7 +321,7 @@ fn apply_event(shared: &Shared, ev: SessionEvent) {
 
 struct PakeApp {
     /// Keeps the background session runtime alive for the app's lifetime.
-    _rt: Option<tokio::runtime::Runtime>,
+    rt: Option<tokio::runtime::Runtime>,
     shared: Shared,
     cmd_tx: tokio::sync::mpsc::UnboundedSender<GuiCmd>,
     tab: GuiTab,
@@ -349,6 +349,28 @@ impl Default for Settings {
     }
 }
 
+/// Shut down the GUI's background runtime without ever blocking inside
+/// another runtime's async context. Plain `Runtime::drop` waits for worker
+/// threads, which Tokio forbids from inside `block_on` (it panics).
+fn shutdown_runtime(rt: tokio::runtime::Runtime) {
+    if tokio::runtime::Handle::try_current().is_ok() {
+        // Defensive: `launch()` normally runs before any runtime is built, but
+        // a library caller might invoke it from an async task. Detach worker
+        // shutdown in that case; outstanding GUI tasks finish on their own.
+        rt.shutdown_background();
+    } else {
+        rt.shutdown_timeout(Duration::from_secs(2));
+    }
+}
+
+impl Drop for PakeApp {
+    fn drop(&mut self) {
+        if let Some(rt) = self.rt.take() {
+            shutdown_runtime(rt);
+        }
+    }
+}
+
 impl PakeApp {
     fn new(
         _cc: &eframe::CreationContext<'_>,
@@ -369,7 +391,7 @@ impl PakeApp {
         // NOTE: the egui context is provided later via `update`; the manager
         // repaints are driven by shared-state polling plus our repaint timer.
         PakeApp {
-            _rt: Some(rt),
+            rt: Some(rt),
             shared,
             cmd_tx,
             tab: match (&tab, initial_code.as_ref()) {
@@ -752,4 +774,31 @@ fn open_terminal_connect(code: &str) -> Result<()> {
     Err(AppError::Runtime(
         "no terminal emulator found — set $TERMINAL or install xdg-terminal-exec".into(),
     ))
+}
+
+#[cfg(test)]
+mod runtime_shutdown_tests {
+    use super::shutdown_runtime;
+
+    fn small_runtime() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("test runtime")
+    }
+
+    #[test]
+    fn shutdown_outside_async_context() {
+        shutdown_runtime(small_runtime());
+    }
+
+    #[test]
+    fn shutdown_inside_async_context_does_not_panic() {
+        // This is the exact situation that used to panic when the egui app
+        // (and its embedded runtime) was dropped from inside main's block_on.
+        let outer = small_runtime();
+        outer.block_on(async {
+            shutdown_runtime(small_runtime());
+        });
+    }
 }
