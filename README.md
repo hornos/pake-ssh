@@ -187,6 +187,13 @@ high/critical finding (including a future CVE in any of these crates)
 fails the build. A clean scan is not a proof of safety — safe-anything
 matches known patterns.
 
+One reported vulnerability has been fixed rather than triaged:
+`RUSTSEC-2026-0620` (scalar-multiplication bug in curve25519-dalek's
+AVX-512 backend, patched in 5.1.0). The old 4.1.3 dependency (via
+`spake2` 0.4) and the 5.0.0 dependency (via `iroh`/`russh`) are both gone:
+`spake2` is now 0.5.0-pre.0 and the whole graph resolves to the patched
+`curve25519-dalek` 5.1.0.
+
 ### Milestones
 
 * **M1: hardened 3-word SPAKE2 & public Nostr signaling, iroh QUIC
