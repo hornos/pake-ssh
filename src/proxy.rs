@@ -6,10 +6,12 @@
 //! TCP ports on 127.0.0.1 (spec §6.3).
 
 use crate::error::{AppError, Result};
-use std::io::{Read, Write};
-use std::os::unix::net::UnixStream;
 
+#[cfg(unix)]
 pub fn run(path: &str) -> Result<()> {
+    use std::io::{Read, Write};
+    use std::os::unix::net::UnixStream;
+
     let stream = UnixStream::connect(path)
         .map_err(|e| AppError::Runtime(format!("connecting IPC socket {path}: {e}")))?;
     let peer = stream
@@ -43,4 +45,11 @@ pub fn run(path: &str) -> Result<()> {
     }
     let _ = up.join();
     Ok(())
+}
+
+#[cfg(not(unix))]
+pub fn run(_path: &str) -> Result<()> {
+    Err(AppError::Runtime(
+        "ProxyCommand IPC mode requires Unix sockets; use --local-port on this platform".into(),
+    ))
 }

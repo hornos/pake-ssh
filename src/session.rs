@@ -314,13 +314,16 @@ async fn serve_once(
     let peer: PeerPayload =
         serde_json::from_slice(&aead_open(&keys.k_sig_aead, &enc_addr_connect)?)
             .map_err(|e| AppError::Auth(format!("peer payload undecodable: {e}")))?;
+    let peer_user = sanitize_display(&peer.username);
+    let peer_os = sanitize_display(&peer.os);
+    let peer_backend = sanitize_display(&peer.backend);
 
     emit_event(
         opts,
         SessionEvent::Connecting {
-            peer_user: peer.username.clone(),
-            peer_os: peer.os.clone(),
-            peer_backend: peer.backend.clone(),
+            peer_user: peer_user.clone(),
+            peer_os: peer_os.clone(),
+            peer_backend,
         },
     );
 
@@ -331,13 +334,13 @@ async fn serve_once(
             Some(tx) => {
                 let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
                 let _ = tx.send(ConsentQuery {
-                    peer_user: peer.username.clone(),
-                    peer_os: peer.os.clone(),
+                    peer_user: peer_user.clone(),
+                    peer_os: peer_os.clone(),
                     reply: reply_tx,
                 });
                 reply_rx.await.unwrap_or(false)
             }
-            None => consent_prompt(&peer).await?,
+            None => consent_prompt(&peer_user, &peer_os).await?,
         };
         if !allowed {
             return Err(AppError::Auth("user rejected the incoming session".into()));
@@ -440,7 +443,7 @@ async fn serve_once(
     emit_event(
         opts,
         SessionEvent::Connected {
-            peer_user: peer.username.clone(),
+            peer_user: peer_user.clone(),
             direct: opts.no_relay,
         },
     );
@@ -603,14 +606,14 @@ pub struct ConsentQuery {
 }
 
 /// Terminal consent prompt (spec §2.3): `--require-consent`.
-async fn consent_prompt(peer: &PeerPayload) -> Result<bool> {
+async fn consent_prompt(peer_user: &str, peer_os: &str) -> Result<bool> {
     use tokio::io::AsyncBufReadExt;
     eprintln!();
     eprintln!("=== Incoming SSH Session Request ===");
     eprintln!("A helper has authenticated with your one-time PAKE code.");
     eprintln!("Connection type: Direct P2P (Encrypted QUIC)");
     eprintln!();
-    eprintln!("  helper: {} ({})", peer.username, peer.os);
+    eprintln!("  helper: {} ({})", peer_user, peer_os);
     eprintln!();
     eprintln!("Allow shell access? [y/N]");
     let mut line = String::new();
@@ -943,10 +946,12 @@ async fn dial(
 
     eprintln!(
         "pake-ssh: peer is {}@{} (backend: {})",
-        peer.username, peer.os, peer.backend
+        sanitize_display(&peer.username),
+        sanitize_display(&peer.os),
+        sanitize_display(&peer.backend)
     );
     if let Some(fp) = &peer.host_key_fp {
-        eprintln!("pake-ssh: peer host key: {fp}");
+        eprintln!("pake-ssh: peer host key: {}", sanitize_display(fp));
     }
 
     // Dial the iroh endpoint over QUIC (hole punch + relay fallback).
@@ -988,7 +993,31 @@ async fn client_session(
         .await
         .map_err(|e| AppError::Traversal(format!("sending bind token: {e}")))?;
 
-    let user = opts.user.clone().unwrap_or_else(|| peer.username.clone());
+    let user = match &opts.user {
+        Some(u) => {
+            if !validate_ssh_username(u) {
+                return Err(AppError::Usage(format!(
+                    "--user `{}` is not a valid SSH username",
+                    sanitize_display(u)
+                )));
+            }
+            u.clone()
+        }
+        None => {
+            if !validate_ssh_username(&peer.username) {
+                return Err(AppError::Auth(format!(
+                    "peer advertised an invalid SSH username `{}`",
+                    sanitize_display(&peer.username)
+                )));
+            }
+            peer.username.clone()
+        }
+    };
+
+    // Private per-session temporary directory (0o700 on Unix) holding the
+    // IPC socket and optional pinned known_hosts file. Cleaned up on drop
+    // even when an error or timeout cuts the session short.
+    let session_dir = TempDirGuard::create()?;
 
     // Build the local ingress plus the ssh arguments that point ssh at it.
     let (ingress, mut ssh_extra, ssh_dest): (Ingress, Vec<String>, String) = if opts.local_port != 0
@@ -1008,24 +1037,22 @@ async fn client_session(
     } else {
         #[cfg(unix)]
         {
-            let path = std::env::temp_dir().join(format!(
-                "pake-ssh-{}.sock",
-                hex::encode::<[u8; 8]>(rand::random())
-            ));
+            let path = session_dir.path().join("ipc.sock");
             let listener = tokio::net::UnixListener::bind(&path)
                 .map_err(|e| AppError::Runtime(format!("binding IPC socket: {e}")))?;
+            // Allow an explicit override (tests point this at the
+            // real CLI binary since current_exe() is the harness).
+            let proxy_bin = std::env::var("PAKE_SSH_PROXY_BIN")
+                .ok()
+                .or_else(|| {
+                    std::env::current_exe()
+                        .ok()
+                        .map(|p| p.to_string_lossy().into_owned())
+                })
+                .unwrap_or_else(|| "pake-ssh".into());
             let proxy = format!(
                 "{} proxy --unix {}",
-                // Allow an explicit override (tests point this at the
-                // real CLI binary since current_exe() is the harness).
-                std::env::var("PAKE_SSH_PROXY_BIN")
-                    .ok()
-                    .or_else(|| {
-                        std::env::current_exe()
-                            .ok()
-                            .map(|p| p.to_string_lossy().into_owned())
-                    })
-                    .unwrap_or_else(|| "pake-ssh".into()),
+                shell_quote(&proxy_bin),
                 shell_quote(&path.to_string_lossy())
             );
             (
@@ -1056,15 +1083,12 @@ async fn client_session(
             .as_deref()
             .and_then(crate::protocol::validate_host_pubkey)
         {
-            let kh_path = std::env::temp_dir().join(format!(
-                "pake-ssh-known-hosts-{}.txt",
-                hex::encode::<[u8; 8]>(rand::random())
-            ));
+            let kh_path = session_dir.path().join("known_hosts");
             let content = format!(
                 // Both destination forms we may present to ssh.
                 "pake-ssh-session {pubkey}\n127.0.0.1 {pubkey}\n"
             );
-            std::fs::write(&kh_path, content)
+            write_private_file(&kh_path, content.as_bytes())
                 .map_err(|e| AppError::Runtime(format!("writing pinned known_hosts: {e}")))?;
             pinned_known_hosts = Some(kh_path);
         }
@@ -1109,7 +1133,7 @@ async fn client_session(
     for a in &opts.ssh_opts {
         cmd.arg(a);
     }
-    cmd.arg(&ssh_dest);
+    cmd.arg("--").arg(&ssh_dest);
     for a in &opts.ssh_args {
         cmd.arg(a);
     }
@@ -1167,11 +1191,76 @@ async fn client_session(
         Some(n) => Err(AppError::Runtime(format!("ssh exited with status {n}"))),
         None => Err(AppError::Runtime("ssh was terminated by a signal".into())),
     };
-    // Clean up the temporary pinned known_hosts file, if any.
-    if let Some(kh) = pinned_known_hosts.as_ref() {
-        let _ = std::fs::remove_file(kh);
-    }
+    drop(session_dir);
     result
+}
+
+/// Validate an SSH username before passing it to the `ssh` client.
+/// Rejects leading `-` (prevents option injection), whitespace, `@`,
+/// control characters and overly long names.
+pub fn validate_ssh_username(user: &str) -> bool {
+    !user.is_empty()
+        && user.len() <= 128
+        && !user.starts_with('-')
+        && !user
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace() || c == '@')
+}
+
+/// Strip control characters (including ANSI escape sequences) from
+/// peer-supplied metadata before displaying it on a terminal or GUI.
+pub fn sanitize_display(s: &str) -> String {
+    s.chars().filter(|c| !c.is_control()).take(128).collect()
+}
+
+/// Private per-session temporary directory (mode 0700 on Unix), removed
+/// recursively when dropped.
+struct TempDirGuard {
+    path: std::path::PathBuf,
+}
+
+impl TempDirGuard {
+    fn create() -> Result<Self> {
+        let dir = std::env::temp_dir().join(format!(
+            "pake-ssh-{}",
+            hex::encode::<[u8; 16]>(rand::random())
+        ));
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        builder
+            .create(&dir)
+            .map_err(|e| AppError::Runtime(format!("creating session temp dir: {e}")))?;
+        Ok(Self { path: dir })
+    }
+
+    fn path(&self) -> &std::path::Path {
+        &self.path
+    }
+}
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
+/// Write a new file with owner-only permissions (0600 on Unix) without
+/// following an existing symlink.
+fn write_private_file(path: &std::path::Path, data: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts.open(path)?;
+    file.write_all(data)
 }
 
 /// Best-effort POSIX shell quoting for the ProxyCommand argument.
@@ -1302,5 +1391,66 @@ fn emit_event(opts: &ServeOpts, event: SessionEvent) {
         println!("{}", event.to_json());
     } else {
         eprintln!("{}", event.to_human());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ssh_username_validation_blocks_option_injection() {
+        assert!(validate_ssh_username("alice"));
+        assert!(validate_ssh_username("alice.smith_1-2"));
+        assert!(!validate_ssh_username(""));
+        assert!(!validate_ssh_username("-oProxyCommand=id"));
+        assert!(!validate_ssh_username("-oLocalCommand=id"));
+        assert!(!validate_ssh_username("alice bob"));
+        assert!(!validate_ssh_username("alice@evil"));
+        assert!(!validate_ssh_username("alice\nbob"));
+        assert!(!validate_ssh_username("alice\x1b[31m"));
+        assert!(!validate_ssh_username(&"a".repeat(129)));
+    }
+
+    #[test]
+    fn display_sanitization_strips_controls() {
+        assert_eq!(sanitize_display("alice"), "alice");
+        assert_eq!(sanitize_display("bob\x1b[31m\r\n"), "bob[31m");
+        assert_eq!(sanitize_display(&"x".repeat(200)).len(), 128);
+    }
+
+    #[test]
+    fn shell_quote_handles_spaces_and_quotes() {
+        assert_eq!(shell_quote("/usr/bin/pake-ssh"), "/usr/bin/pake-ssh");
+        assert_eq!(
+            shell_quote("/home/user/My Tools/pake-ssh"),
+            "'/home/user/My Tools/pake-ssh'"
+        );
+        assert_eq!(shell_quote("a'b$(id)"), "'a'\\''b$(id)'");
+    }
+
+    #[test]
+    fn temp_dir_is_private_and_cleaned_up() {
+        let dir_path = {
+            let guard = TempDirGuard::create().unwrap();
+            let p = guard.path().to_path_buf();
+            assert!(p.is_dir());
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = std::fs::metadata(&p).unwrap().permissions().mode() & 0o777;
+                assert_eq!(mode, 0o700);
+            }
+            let f = p.join("known_hosts");
+            write_private_file(&f, b"test").unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = std::fs::metadata(&f).unwrap().permissions().mode() & 0o777;
+                assert_eq!(mode, 0o600);
+            }
+            p
+        };
+        assert!(!dir_path.exists());
     }
 }

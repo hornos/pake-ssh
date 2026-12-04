@@ -17,7 +17,7 @@
 //! propagated as EOF; any tampering is reported as `InvalidData`, which the
 //! session layer turns into the spec's authentication failure (exit code 4).
 
-use crate::crypto::Key32;
+use crate::crypto::{scrub_bytes, Key32};
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{ChaCha20Poly1305, Nonce};
 use std::io;
@@ -85,8 +85,12 @@ impl<W: AsyncWrite + Unpin> AeadFrameWriter<W> {
         let aad = aad_for(ct_len);
         let mut frame = Vec::with_capacity(HEADER_LEN + ct_len);
         frame.extend_from_slice(&(ct_len as u32).to_be_bytes());
+        let next_counter = self
+            .counter
+            .checked_add(1)
+            .ok_or_else(|| io::Error::other("app frame nonce counter exhausted"))?;
         let nonce = nonce_for(self.counter);
-        self.counter = self.counter.wrapping_add(1);
+        self.counter = next_counter;
         let ct = cipher
             .encrypt(
                 Nonce::from_slice(&nonce),
@@ -162,6 +166,12 @@ impl<W: AsyncWrite + Unpin> AsyncWrite for AeadFrameWriter<W> {
             Poll::Ready(Ok(())) => Pin::new(&mut this.inner).poll_shutdown(cx),
             other => other,
         }
+    }
+}
+
+impl<W> Drop for AeadFrameWriter<W> {
+    fn drop(&mut self) {
+        scrub_bytes(&mut self.key);
     }
 }
 
@@ -288,6 +298,9 @@ impl<R: AsyncRead + Unpin> AsyncRead for AeadFrameReader<R> {
             }
 
             // 4. Decrypt and authenticate.
+            let Some(next_counter) = this.counter.checked_add(1) else {
+                return Poll::Ready(Err(io::Error::other("app frame nonce counter exhausted")));
+            };
             let cipher = ChaCha20Poly1305::new_from_slice(&this.key).expect("32-byte key");
             let nonce = nonce_for(this.counter);
             let aad = aad_for(this.ciphertext.len());
@@ -299,7 +312,7 @@ impl<R: AsyncRead + Unpin> AsyncRead for AeadFrameReader<R> {
                 },
             ) {
                 Ok(plain) => {
-                    this.counter = this.counter.wrapping_add(1);
+                    this.counter = next_counter;
                     this.plaintext = plain;
                     this.plaintext_pos = 0;
                     this.reset_frame();
@@ -307,6 +320,12 @@ impl<R: AsyncRead + Unpin> AsyncRead for AeadFrameReader<R> {
                 Err(_) => return Poll::Ready(Err(auth_error())),
             }
         }
+    }
+}
+
+impl<R> Drop for AeadFrameReader<R> {
+    fn drop(&mut self) {
+        scrub_bytes(&mut self.key);
     }
 }
 
@@ -385,5 +404,14 @@ mod tests {
         let mut r = AeadFrameReader::new(b, [2u8; 32]);
         let mut out = Vec::new();
         assert!(r.read_to_end(&mut out).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn nonce_counter_exhaustion_fails_closed() {
+        let (a, _b) = tokio::io::duplex(4096);
+        let mut w = AeadFrameWriter::new(a, [1u8; 32]);
+        w.counter = u64::MAX;
+        let err = w.write_all(b"x").await.unwrap_err();
+        assert!(err.to_string().contains("exhausted"));
     }
 }

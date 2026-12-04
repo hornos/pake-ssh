@@ -45,9 +45,17 @@ pub struct SessionKeys {
     pub k_app_s2c: Key32,
 }
 
+/// Overwrite key material in place so the compiler cannot elide the scrub.
+pub fn scrub_bytes(buf: &mut [u8]) {
+    for b in buf.iter_mut() {
+        // SAFETY: `b` is a valid, aligned mutable reference to a `u8`.
+        unsafe { std::ptr::write_volatile(b, 0) };
+    }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+}
+
 impl Drop for SessionKeys {
     fn drop(&mut self) {
-        // Best-effort scrub of key material on teardown.
         for k in [
             &mut self.k_confirm_connect,
             &mut self.k_confirm_serve,
@@ -56,7 +64,7 @@ impl Drop for SessionKeys {
             &mut self.k_app_c2s,
             &mut self.k_app_s2c,
         ] {
-            k.fill(0);
+            scrub_bytes(k);
         }
     }
 }
