@@ -112,7 +112,7 @@ impl PakeCode {
 
     /// Total entropy of the code in bits (slot + words).
     pub fn entropy_bits(&self) -> f64 {
-        let word_bits = self.words.len() as f64 * (7776.0f64).log2();
+        let word_bits = self.words.len() as f64 * (wordlist::generatable_len() as f64).log2();
         let slot_bits = (9000.0f64).log2();
         word_bits + slot_bits
     }
@@ -154,6 +154,18 @@ mod tests {
     }
 
     #[test]
+    fn many_generated_codes_roundtrip() {
+        // Regression: four EFF words contain a hyphen and used to produce
+        // codes that could not be parsed back (~0.5% of 10-word codes).
+        for _ in 0..2_000 {
+            let code = PakeCode::generate(PQC_MIN_WORDS).unwrap();
+            assert_eq!(PakeCode::parse(&code.to_string()).unwrap(), code);
+        }
+        let err = PakeCode::parse("4321-drop-down-falcon-velvet").unwrap_err();
+        assert_eq!(err.exit_code(), 2);
+    }
+
+    #[test]
     fn normalizes_user_input() {
         let code = PakeCode::parse(" 4321-Amber-Falcon-Velvet ").unwrap();
         assert_eq!(code.to_string(), "4321-amber-falcon-velvet");
@@ -163,8 +175,8 @@ mod tests {
 
     #[test]
     fn entropy_budget() {
-        // 3 words from a 7776-word list ≈ 38.77 bits.
-        let bits = 3.0 * (7776.0f64).log2();
+        // 3 words from the 7,772-word generatable list ≈ 38.77 bits.
+        let bits = 3.0 * (wordlist::generatable_len() as f64).log2();
         assert!((bits - 38.77).abs() < 0.01);
     }
 
