@@ -1,4 +1,4 @@
-//! Post-quantum transport policy for `--pqc-only`.
+//! Post-quantum transport policy for the default protocol v2.
 //!
 //! Protocol v2 already gets its confidentiality, integrity and peer
 //! authentication from ML-KEM-768 + a high-entropy pre-shared code (see
@@ -17,7 +17,7 @@
 //!
 //! The hybrid group is the interoperable way to be post-quantum in TLS
 //! today: the classical X25519 share does not weaken the result because an
-//! attacker must also recover the ML-KEM secret. `--pqc-only` fails closed
+//! attacker must also recover the ML-KEM secret. This mode fails closed
 //! when a peer or relay cannot negotiate it.
 
 use crate::error::{AppError, Result};

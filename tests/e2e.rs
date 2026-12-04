@@ -309,6 +309,29 @@ async fn pqc_only_rejects_a_short_code_before_any_network_io() {
     .await
     .unwrap_err();
     assert_eq!(err.exit_code(), 2);
+
+    // An `ssh` that cannot negotiate the pinned algorithms is refused before
+    // any signaling traffic, so the host's one-time code is not consumed.
+    let good = PakeCode::generate(pake_ssh::code::PQC_MIN_WORDS).unwrap();
+    let err = connect(
+        &ConnectOpts {
+            code: good.to_string(),
+            pqc_only: true,
+            no_relay: true,
+            iroh_relay: None,
+            ssh_bin: "/nonexistent/pake-ssh-no-such-ssh".into(),
+            local_port: 0,
+            strict_host_key: StrictHostKey::No,
+            user: None,
+            ssh_opts: Vec::new(),
+            ssh_args: Vec::new(),
+        },
+        &net.connect,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.exit_code(), 2);
+    assert!(err.to_string().contains("cannot run"), "{err}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 
 /// SPAKE2 protocol version (default, 3-word code).
 pub const PROTOCOL_VERSION: u32 = 1;
-/// ML-KEM + PSK protocol version (`--pqc-only`, high-entropy code).
+/// ML-KEM + PSK protocol version (the default; `--no-pqc` selects v1).
 pub const PROTOCOL_VERSION_V2: u32 = 2;
 
 /// FIPS 203 ML-KEM-768 encapsulation-key size in bytes.

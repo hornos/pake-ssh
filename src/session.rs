@@ -607,7 +607,7 @@ pub struct ConnectOpts {
     pub code: String,
     pub no_relay: bool,
     pub iroh_relay: Option<String>,
-    /// Must match the host's mode; `--pqc-only` requires a ≥10-word code.
+    /// Must match the host's mode; the default requires a ≥10-word code.
     pub pqc_only: bool,
     pub ssh_bin: String,
     pub local_port: u16,
@@ -633,6 +633,9 @@ pub async fn connect(opts: &ConnectOpts, factory: &dyn SignalingFactory) -> Resu
     let code = PakeCode::parse(&opts.code)?;
     if opts.pqc_only {
         code.require_pq()?;
+        // Fail before touching the network: an `ssh` that cannot negotiate
+        // the pinned algorithms must not consume the host's one-time code.
+        require_pq_ssh(&opts.ssh_bin)?;
     }
     let mut sig = factory.make(code.slot);
     sig.wait_ready(SIGNALING_READY).await?;
@@ -1050,7 +1053,6 @@ async fn client_session(
         // Inner SSH must not downgrade to a classical key exchange or a
         // 128-bit cipher. Command-line options come first, so they win over
         // any later user-supplied `-o` values (OpenSSH keeps the first).
-        require_pq_ssh(&opts.ssh_bin)?;
         for pinned in [
             "KexAlgorithms=mlkem768x25519-sha256",
             "Ciphers=chacha20-poly1305@openssh.com",
@@ -1224,7 +1226,7 @@ fn require_pq_ssh(ssh_bin: &str) -> Result<()> {
         let text = String::from_utf8_lossy(&out.stdout);
         if !out.status.success() || !text.lines().any(|l| l.trim() == want) {
             return Err(AppError::Usage(format!(
-                "`{ssh_bin}` does not support the post-quantum {label} `{want}` required by --pqc-only"
+                "`{ssh_bin}` does not support the post-quantum {label} `{want}` required by post-quantum mode; pass --no-pqc to allow classical algorithms"
             )));
         }
     }

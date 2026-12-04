@@ -1,4 +1,4 @@
-//! Application-layer AEAD framing for `--pqc-only` protocol v2.
+//! Application-layer AEAD framing for the default protocol v2.
 //!
 //! iroh's QUIC connection is already TLS-protected, but its node identity is
 //! Ed25519-only, so a quantum adversary could in principle impersonate a node.

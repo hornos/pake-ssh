@@ -329,6 +329,10 @@ struct PakeApp {
     connect_code: String,
     connect_status: String,
     settings: Settings,
+    /// Connect-side protocol choice. Deliberately separate from
+    /// `settings.pqc_only`: unticking it for an old host must never switch
+    /// this machine's own sharing to the non-post-quantum protocol.
+    connect_pqc: bool,
     clipboard_error: Option<String>,
 }
 
@@ -414,6 +418,7 @@ impl PakeApp {
             connect_code: initial_code.unwrap_or_default(),
             connect_status: String::new(),
             settings: initial,
+            connect_pqc: true,
             clipboard_error: None,
         }
     }
@@ -674,7 +679,7 @@ impl PakeApp {
             );
             ui.add_space(4.0);
             ui.checkbox(
-                &mut self.settings.pqc_only,
+                &mut self.connect_pqc,
                 "Host is post-quantum (default): 10-word code",
             )
             .on_hover_text("Untick only if the host was shared with --no-pqc");
@@ -683,7 +688,7 @@ impl PakeApp {
                 .add(egui::Button::new(egui::RichText::new("Connect").strong()))
                 .clicked()
             {
-                match open_terminal_connect(&self.connect_code, self.settings.pqc_only) {
+                match open_terminal_connect(&self.connect_code, self.connect_pqc) {
                     Ok(()) => {
                         self.connect_status =
                             "Terminal opened — the SSH session runs there.".into();
