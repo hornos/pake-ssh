@@ -256,7 +256,7 @@ hostile.
 
 | Mode | Relays | Notes |
 |---|---|---|
-| `nostr` (default) | `wss://relay.damus.io`, `wss://nos.lol`, `wss://relay.snort.social` | Uses several relays at once for redundancy. Messages are ephemeral Nostr events signed with a throwaway key. |
+| `nostr` (default) | `wss://relay.damus.io`, `wss://relay.primal.net`, `wss://relay.snort.social` | Uses several relays at once for redundancy. Messages are ephemeral Nostr events signed with a throwaway key. |
 | `wormhole` | `wss://relay.magic-wormhole.io/v1` | One Magic Wormhole mailbox. Both peers must use the same server. |
 | `hybrid` | both | Publishes on both and uses whichever answers first. |
 
@@ -270,6 +270,12 @@ the code words, the IP addresses of the peers, usernames, or any traffic.
 The first digits of the code are the slot. It selects a room on the relay that
 is identified only by a hash and recycles every ten minutes, so a slot can be
 reused later without collision.
+
+Some public relays pass announcements on to whoever is connected at that
+moment without keeping them. The host therefore repeats its announcement every
+few seconds until a helper answers or the code expires. Each relay prints a
+line on stderr when it connects or proves unavailable, so a failed session
+shows which relays were reachable.
 
 ## SSH backends
 
@@ -425,9 +431,10 @@ Consumers should ignore fields they do not know.
 |---|---|
 | `post-quantum mode needs at least 10 EFF words` | The code is too short for the default mode. Either use a 10-word code from `pake-ssh serve`, or pass `--no-pqc` on both peers. |
 | `` `ssh` does not support the post-quantum key exchange …`` | The helper's OpenSSH is older than 9.9. Upgrade it, or use `--no-pqc` on both peers. |
-| `no host is advertising this code` (exit 3) | The host is not running, the code expired, the words were mistyped, or the peers use different modes or relays. Check that exactly one of `--no-pqc` is used on both sides, and that `--signaling` and `--relay` match. |
+| `no host is advertising this code` (exit 3) | The host is not running, the code expired, the words were mistyped, or the peers share no working relay. Check that `--no-pqc` is used on both sides or on neither, that `--signaling` and `--relay` match, and look for `unavailable` lines on both sides. |
+| `signaling relay … unavailable` on stderr | That relay could not be reached, or it does not support the TLS required in the default mode. The session continues on the remaining relays. |
 | `key confirmation failed … single-attempt bailout` (exit 4) | Someone answered with a wrong code, or a relay injected data. The code is now invalid; start the host again for a new one. |
-| `signaling: …` immediately (exit 3) | No signaling relay could be reached, or a relay does not support TLS 1.3 with `X25519MLKEM768`. Check the network connection, or use `--relay` with a relay that supports it. |
+| `signaling: …` immediately (exit 3) | No signaling relay could be reached at all. Check the network connection, or use `--relay` with a relay that supports the required TLS. |
 | `ProxyCommand IPC mode requires Unix sockets` | Your platform has no Unix sockets. Add `--local-port <port>`. |
 | `subsystem request failed` for `sftp` | The built-in server does not serve SFTP. Use `--backend system` on the host for file transfer. |
 | The session ends with `session I/O error` | The data connection ended unexpectedly, for example because the network changed or a relay reset it. A tampered frame is reported differently, as exit code 4. Start a new session. |

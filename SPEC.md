@@ -358,13 +358,25 @@ the mailbox application `pake-ssh.dev/v1`.
 
 ### 6.2 Nostr adapter (`--signaling nostr`)
 
-* Default relays: `wss://relay.damus.io`, `wss://nos.lol`,
-  `wss://relay.snort.social`. Replace with `--relay`.
+* Default relays: `wss://relay.damus.io`, `wss://relay.primal.net`,
+  `wss://relay.snort.social`. Replace with `--relay`. All three accept
+  protocol v2's TLS requirements; a relay that does not is reported on
+  stderr as unavailable and skipped.
 * Each session creates a throwaway secp256k1 key. Events are of kind `25050`
   and are signed (BIP340 Schnorr). The key is discarded with the session and
   identifies nothing.
 * The host publishes to every relay it is connected to and considers the
   publish complete when at least one relay acknowledges it (8 s timeout).
+* **Repeated announcement.** Some public relays accept an event without
+  storing it and deliver it only to clients that are subscribed at that
+  moment. While the host waits for a helper it therefore publishes `Msg1`
+  again every 5 seconds until the TTL expires. The message is identical each
+  time; stored-event relays answer "duplicate", and the helper removes
+  repeated announcements by `serve_nonce`. The Wormhole mailbox stores
+  messages, so this applies to Nostr and hybrid mode only.
+* Each relay prints one status line on stderr when it connects or when its
+  20 s connection budget runs out, for example
+  `pake-ssh: signaling relay wss://… unavailable (reason)`.
 * Incoming events are accepted only if the signature verifies, the event id
   matches, the event carries a room tag of this session, and its content has
   not been seen before. Each relay's `created_at` is kept with the message so
@@ -869,6 +881,7 @@ For `connect`, the exit code is `pake-ssh`'s own when `pake-ssh` fails, and
 | Nostr relay connect budget | 20 s | Per relay. |
 | Signaling publish acknowledgement | 8 s | Per publish. |
 | Wormhole connect timeout | 15 s | Mailbox connection. |
+| `REANNOUNCE_INTERVAL` | 5 s | Host: interval between repeated announcements on Nostr relays. |
 | Code lifetime in the GUI | 180 s | Fixed. |
 
 ---

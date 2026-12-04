@@ -85,6 +85,13 @@ pub trait Signaling: Send {
     /// code 3.
     fn wait_ready(&self, timeout: Duration) -> futures_util::future::BoxFuture<'_, Result<()>>;
 
+    /// How often the host must repeat its first message while waiting for
+    /// the peer. Relays that store messages need nothing (`None`); relays
+    /// that only deliver to current subscribers return an interval.
+    fn reannounce_interval(&self) -> Option<Duration> {
+        None
+    }
+
     /// Close all relay connections immediately (spec §5.3 step 4: the client
     /// closes signaling as soon as Msg3 is verified).
     fn close(&self);
@@ -98,7 +105,7 @@ pub trait SignalingFactory: Send + Sync {
 /// Default public Nostr relays (spec §3.1).
 pub const DEFAULT_RELAYS: &[&str] = &[
     "wss://relay.damus.io",
-    "wss://nos.lol",
+    "wss://relay.primal.net",
     "wss://relay.snort.social",
 ];
 
@@ -145,6 +152,11 @@ pub struct HybridSignaling {
 }
 
 impl Signaling for HybridSignaling {
+    fn reannounce_interval(&self) -> Option<Duration> {
+        // The mailbox stores messages, but the Nostr half may not.
+        self.nostr.reannounce_interval()
+    }
+
     fn publish(&self, content: &str) -> futures_util::future::BoxFuture<'_, Result<()>> {
         let a = self.nostr.publish(content);
         let b = self.wormhole.publish(content);

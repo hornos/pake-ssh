@@ -146,7 +146,7 @@ async fn serve_once(
             ek: Vec<u8>,
         },
     }
-    let handshake = if opts.pqc_only {
+    let (handshake, msg1_json) = if opts.pqc_only {
         let (dk, ek) = MlKem768::generate_keypair();
         let ek_bytes = ek.to_bytes().as_slice().to_vec();
         let msg1 = Msg1Pq {
@@ -155,8 +155,9 @@ async fn serve_once(
             serve_nonce: hex::encode(serve_nonce),
             ek: hex::encode(&ek_bytes),
         };
-        sig.publish(&serde_json::to_string(&msg1)?).await?;
-        HostHandshake::V2 { dk, ek: ek_bytes }
+        let json = serde_json::to_string(&msg1)?;
+        sig.publish(&json).await?;
+        (HostHandshake::V2 { dk, ek: ek_bytes }, json)
     } else {
         let (spake_b, x_star) = Spake2::<Ed25519Group>::start_b(
             &Password::new(code.password()),
@@ -170,11 +171,15 @@ async fn serve_once(
             serve_nonce: hex::encode(serve_nonce),
             x_star: hex::encode(&x_star),
         };
-        sig.publish(&serde_json::to_string(&msg1)?).await?;
-        HostHandshake::V1 {
-            spake: spake_b,
-            x_star,
-        }
+        let json = serde_json::to_string(&msg1)?;
+        sig.publish(&json).await?;
+        (
+            HostHandshake::V1 {
+                spake: spake_b,
+                x_star,
+            },
+            json,
+        )
     };
 
     let username = current_username();
@@ -205,6 +210,7 @@ async fn serve_once(
         V1(Msg2),
         V2(Msg2Pq),
     }
+    let reannounce = sig.reannounce_interval();
     let offer = loop {
         let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
             return Err(AppError::Signaling(format!(
@@ -212,20 +218,37 @@ async fn serve_once(
                 opts.ttl.as_secs()
             )));
         };
-        match tokio::time::timeout(remaining, sig.recv()).await {
-            Err(_) => {
-                return Err(AppError::Signaling(format!(
-                    "TTL of {}s expired before a helper connected",
-                    opts.ttl.as_secs()
-                )))
+        // On relays that do not store messages, a helper that subscribes
+        // after our first announcement would never find us. Repeat it at a
+        // polite interval until someone answers.
+        let repeat = async {
+            match reannounce {
+                Some(interval) => tokio::time::sleep(interval).await,
+                None => std::future::pending().await,
             }
-            Ok(None) => return Err(AppError::Signaling("lost all signaling relays".into())),
-            Ok(Some(ReceivedMsg { content, .. })) => match decode_msg(&content) {
-                Ok(Inbound::M2(m2)) if !opts.pqc_only => break Offer::V1(m2),
-                Ok(Inbound::M2Pq(m2)) if opts.pqc_only => break Offer::V2(m2),
-                // Our own Msg1 echoes and unrelated events are ignored.
-                Ok(_) => continue,
-                Err(_) => continue,
+        };
+        tokio::select! {
+            _ = repeat => {
+                sig.publish(&msg1_json).await?;
+                continue;
+            }
+            received = tokio::time::timeout(remaining, sig.recv()) => match received {
+                Err(_) => {
+                    return Err(AppError::Signaling(format!(
+                        "TTL of {}s expired before a helper connected",
+                        opts.ttl.as_secs()
+                    )))
+                }
+                Ok(None) => {
+                    return Err(AppError::Signaling("lost all signaling relays".into()))
+                }
+                Ok(Some(ReceivedMsg { content, .. })) => match decode_msg(&content) {
+                    Ok(Inbound::M2(m2)) if !opts.pqc_only => break Offer::V1(m2),
+                    Ok(Inbound::M2Pq(m2)) if opts.pqc_only => break Offer::V2(m2),
+                    // Our own Msg1 echoes and unrelated events are ignored.
+                    Ok(_) => continue,
+                    Err(_) => continue,
+                },
             },
         }
     };

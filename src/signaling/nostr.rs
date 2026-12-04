@@ -30,6 +30,8 @@ pub const KIND: u64 = 25050;
 const RELAY_CONNECT_BUDGET: Duration = Duration::from_secs(20);
 /// Timeout for at least one relay acknowledging an EVENT publish.
 const PUBLISH_ACK_TIMEOUT: Duration = Duration::from_secs(8);
+/// How often the host repeats its announcement while waiting for a helper.
+const REANNOUNCE_INTERVAL: Duration = Duration::from_secs(5);
 
 /// A Nostr event in wire format (NIP-01).
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -325,6 +327,14 @@ impl Signaling for NostrSignaling {
         })
     }
 
+    /// Public Nostr relays may accept an event without storing it
+    /// ("ephemeral: will not be stored"), so a subscriber that connects
+    /// after the first publish would never see it. Repeating the
+    /// announcement keeps the host discoverable for the whole TTL.
+    fn reannounce_interval(&self) -> Option<Duration> {
+        Some(REANNOUNCE_INTERVAL)
+    }
+
     fn close(&self) {
         let _ = self.inner.close_tx.send(true);
     }
@@ -339,13 +349,25 @@ impl Drop for NostrSignaling {
 async fn relay_task(url: String, inner: Arc<Inner>, cmd_rx: UnboundedReceiver<RelayCmd>) {
     let deadline = Instant::now() + RELAY_CONNECT_BUDGET;
     let mut backoff = Duration::from_secs(1);
+    let mut last_err: Option<String> = None;
     let (ws_stream, _resp) = loop {
         if Instant::now() >= deadline {
+            // A relay that cannot be reached (or, in post-quantum mode, that
+            // does not support the required TLS key exchange) is skipped;
+            // the session continues on the remaining relays.
+            eprintln!(
+                "pake-ssh: signaling relay {url} unavailable{}",
+                last_err.map(|e| format!(" ({e})")).unwrap_or_default()
+            );
             return;
         }
         match connect_relay(&url, inner.pqc_only).await {
-            Ok(ws) => break ws,
-            Err(_) => {
+            Ok(ws) => {
+                eprintln!("pake-ssh: signaling relay {url} connected");
+                break ws;
+            }
+            Err(e) => {
+                last_err = Some(describe_connect_error(&e, inner.pqc_only));
                 tokio::time::sleep(backoff).await;
                 backoff = (backoff * 2).min(Duration::from_secs(5));
             }
@@ -468,6 +490,16 @@ fn handle_relay_text(inner: &Arc<Inner>, pending_id: &mut Option<String>, text: 
             }
         }
         _ => {}
+    }
+}
+
+/// Turn a relay connection failure into a one-line reason for the user.
+fn describe_connect_error(err: &str, pqc_only: bool) -> String {
+    if pqc_only && err.contains("HandshakeFailure") {
+        "it does not support TLS 1.3 with X25519MLKEM768, which post-quantum mode requires"
+            .to_string()
+    } else {
+        err.to_string()
     }
 }
 
