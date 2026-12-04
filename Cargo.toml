@@ -4,7 +4,10 @@ version = "0.1.0"
 edition = "2021"
 description = "Ad-hoc P2P SSH sessions authenticated by a one-time 10-word code, over untrusted public relays — post-quantum (ML-KEM-768) by default"
 license = "MIT OR Apache-2.0"
-rust-version = "1.85"
+readme = "README.md"
+keywords = ["ssh", "p2p", "post-quantum", "ml-kem", "remote-access", "nat-traversal"]
+categories = ["command-line-utilities", "network-programming", "cryptography"]
+rust-version = "1.87"
 
 [dependencies]
 # CLI & error handling

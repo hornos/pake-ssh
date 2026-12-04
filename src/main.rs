@@ -75,10 +75,10 @@ async fn dispatch(cli: Cli) -> Result<()> {
     }
 }
 
-/// GUI is milestone M3; until then the default launch explains the CLI path.
+/// Headless builds explain how to get the GUI.
 #[cfg(not(feature = "gui"))]
 fn gui_stub() -> Result<()> {
-    eprintln!("pake-ssh: the QuickSupport GUI (milestone M3) is not built yet.");
+    eprintln!("pake-ssh: this build does not include the QuickSupport GUI.");
     eprintln!();
     eprintln!("  to share access:   pake-ssh serve");
     eprintln!("  to connect:        pake-ssh connect <CODE>");

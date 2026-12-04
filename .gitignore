@@ -1,5 +1,9 @@
 /target
+/dist
 Cargo.lock.bak
+*.sarif
+.DS_Store
+
 *.swp
 .idea/
 .vscode/

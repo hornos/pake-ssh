@@ -5,9 +5,11 @@
 //! TLS, app-layer AEAD) is the default; `--no-pqc` selects the classical
 //! 3-word SPAKE2 protocol v1 for compatibility.
 //!
-//! M1 milestone: hardened 3-word SPAKE2 + Nostr signaling + iroh transport +
-//! `system` sshd backend, full CLI. M2 (built-in russh backend), M3 (egui
-//! QuickSupport GUI) and M4 (release builds) follow.
+//! Signaling runs over public Nostr relays, a Magic Wormhole mailbox, or
+//! both. The host side bridges the tunnel to the local `sshd` or to a
+//! built-in in-memory `russh` server; the client hands it to the system
+//! `ssh` client. A QuickSupport-style GUI is available with the `gui`
+//! feature. See SPEC.md for the full protocol and threat model.
 
 pub mod backend;
 pub mod builtin;

@@ -23,7 +23,7 @@ pub enum Backend {
     /// Bridge the authenticated iroh stream to this local SSH endpoint.
     System(SocketAddr),
     /// Run the built-in in-memory `russh` server bound only to the iroh
-    /// stream (milestone M2 — stubbed in this build).
+    /// stream.
     Builtin,
 }
 

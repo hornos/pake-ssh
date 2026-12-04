@@ -7,9 +7,10 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 pub enum SignalingMode {
     /// Ephemeral Nostr events (kind 25050) over public TLS WebSocket relays.
     Nostr,
-    /// Magic Wormhole mailbox servers (milestone M1b — not yet in this build).
+    /// Magic Wormhole mailbox servers (a single mailbox; both peers must
+    /// use the same one).
     Wormhole,
-    /// Nostr with a Wormhole fallback (milestone M1b).
+    /// Nostr and a Wormhole mailbox at once; whichever delivers first wins.
     Hybrid,
 }
 
