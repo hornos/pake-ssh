@@ -41,6 +41,13 @@ const MSG3_WAIT: Duration = Duration::from_secs(20);
 const MAX_ATTEMPTS: usize = 3;
 /// How long the client waits for its local `ssh` to attach to the ingress.
 const INGRESS_ACCEPT_TIMEOUT: Duration = Duration::from_secs(30);
+/// Per-attempt budget for the QUIC dial.
+const DIAL_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(15);
+/// QUIC dial attempts on timeout. Each failed attempt still drives iroh's
+/// background path discovery (relay handshake, reflexive addresses, hole
+/// punch), so a retry seconds later routinely succeeds where the first
+/// attempt timed out.
+const DIAL_ATTEMPTS: usize = 3;
 
 // ---------------------------------------------------------------------------
 // serve
@@ -954,11 +961,57 @@ async fn dial(
         eprintln!("pake-ssh: peer host key: {}", sanitize_display(fp));
     }
 
-    // Dial the iroh endpoint over QUIC (hole punch + relay fallback).
-    let conn = ep
-        .connect(peer.endpoint_addr.clone(), alpn(pqc_only))
-        .await
-        .map_err(|e| AppError::Traversal(format!("connecting to host: {e}")))?;
+    // Dial the iroh endpoint over QUIC (hole punch + relay fallback). A dial
+    // can time out while iroh is still learning a usable path to the host;
+    // every failed attempt advances that discovery, so retry timeouts before
+    // giving up. Non-timeout errors (ALPN mismatch, endpoint closed, …) are
+    // definitive and surface immediately.
+    let mut conn = None;
+    let mut last_err = String::new();
+    for attempt in 1..=DIAL_ATTEMPTS {
+        let dialed = tokio::time::timeout(
+            DIAL_ATTEMPT_TIMEOUT,
+            ep.connect(peer.endpoint_addr.clone(), alpn(pqc_only)),
+        )
+        .await;
+        match dialed {
+            Ok(Ok(c)) => {
+                conn = Some(c);
+                break;
+            }
+            Ok(Err(e)) => {
+                let timed_out = matches!(
+                    &e,
+                    iroh::endpoint::ConnectError::Connection {
+                        source: iroh::endpoint::ConnectionError::TimedOut,
+                        meta: _,
+                    }
+                );
+                last_err = e.to_string();
+                if !timed_out {
+                    return Err(AppError::Traversal(format!(
+                        "connecting to host: {last_err}"
+                    )));
+                }
+            }
+            Err(_elapsed) => {
+                last_err = format!("timed out after {}s", DIAL_ATTEMPT_TIMEOUT.as_secs())
+            }
+        }
+        if attempt < DIAL_ATTEMPTS {
+            eprintln!(
+                "pake-ssh: no path to the host yet ({last_err}), retrying {attempt}/{}...",
+                DIAL_ATTEMPTS - 1
+            );
+        }
+    }
+    let conn = conn.ok_or_else(|| {
+        AppError::Traversal(format!(
+            "connecting to host: {last_err} — no direct or relay path could be established; \
+             check that outbound UDP and TCP/443 are allowed, or try `--no-relay` for a \
+             direct-only path"
+        ))
+    })?;
 
     Ok((conn, keys, peer))
 }
