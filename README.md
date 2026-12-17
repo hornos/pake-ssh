@@ -435,6 +435,7 @@ Consumers should ignore fields they do not know.
 | `signaling relay … unavailable` on stderr | That relay could not be reached, or it does not support the TLS required in the default mode. The session continues on the remaining relays. |
 | `key confirmation failed … single-attempt bailout` (exit 4) | Someone answered with a wrong code, or a relay injected data. The code is now invalid; start the host again for a new one. |
 | `signaling: …` immediately (exit 3) | No signaling relay could be reached at all. Check the network connection, or use `--relay` with a relay that supports the required TLS. |
+| `no path to the host yet …, retrying` on stderr, then success or `connecting to host: timed out` (exit 5) | The QUIC hole punch or relay route was not ready for the first dial; `pake-ssh` retries up to three times. If it still fails, one peer (or both) cannot reach an `iroh` relay: check outbound UDP and TCP/443, try a different network, or have both sides use `--no-relay` on a network with a direct UDP path. |
 | `ProxyCommand IPC mode requires Unix sockets` | Your platform has no Unix sockets. Add `--local-port <port>`. |
 | `subsystem request failed` for `sftp` | The built-in server does not serve SFTP. Use `--backend system` on the host for file transfer. |
 | The session ends with `session I/O error` | The data connection ended unexpectedly, for example because the network changed or a relay reset it. A tampered frame is reported differently, as exit code 4. Start a new session. |

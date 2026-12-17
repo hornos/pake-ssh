@@ -876,6 +876,8 @@ For `connect`, the exit code is `pake-ssh`'s own when `pake-ssh` fails, and
 | `MSG3_WAIT` | 20 s | Helper: waiting for the host's reply per candidate. |
 | `MAX_ATTEMPTS` | 3 | Helper: candidates tried before giving up. |
 | `INGRESS_ACCEPT_TIMEOUT` | 30 s | Waiting for `ssh` to connect to the ingress. |
+| `DIAL_ATTEMPT_TIMEOUT` | 15 s | Helper: per-attempt budget for the QUIC dial. |
+| `DIAL_ATTEMPTS` | 3 | Helper: QUIC dial attempts; each timed-out attempt continues `iroh`'s path discovery. |
 | `ADDR_READY_TIMEOUT` | 10 s | Waiting for the `iroh` endpoint to learn an address. |
 | Default TTL | 180 s | Lifetime of an unclaimed code. |
 | Nostr relay connect budget | 20 s | Per relay. |
