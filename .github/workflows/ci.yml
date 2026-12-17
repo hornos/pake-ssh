@@ -68,7 +68,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Headless CLI build
         run: cargo build --locked --release
-      - name: QuickSupport GUI build (feature: gui)
+      - name: "QuickSupport GUI build (feature: gui)"
         run: cargo build --locked --release --features gui
       - name: Smoke test CLI
         shell: bash
