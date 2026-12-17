@@ -62,22 +62,43 @@ pub async fn make_endpoint(
         .map_err(|e| AppError::Traversal(format!("binding iroh endpoint: {e}")))
 }
 
-/// The endpoint is shareable once it knows how it can be reached: a home
-/// relay URL and/or direct socket addresses. Poll the address watcher until
-/// then (or hand back whatever we have on timeout — iroh keeps discovering
-/// in the background and connections can still use the relay).
-pub async fn endpoint_addr(ep: &Endpoint) -> Result<iroh::EndpointAddr> {
+/// The endpoint is shareable once it knows how it can be reached.
+///
+/// With the relay fallback enabled (the default) we wait for a **relay
+/// URL**: an iroh endpoint that has attached to a relay is reachable from
+/// anywhere, while a bare reflexive IP learned from STUN is usually behind
+/// the same kind of NAT that made us need relays in the first place —
+/// announcing it as shareable early is what makes the peer's first dial
+/// time out ("no path to the host yet"). In `--no-relay` mode a direct IP
+/// is the only possible path, so we wait for that instead.
+///
+/// If neither appears within [`ADDR_READY_TIMEOUT`] the network has no
+/// usable inbound route; that is reported as an error rather than
+/// announced as a best-effort address the peer can only fail to dial.
+pub async fn endpoint_addr(ep: &Endpoint, relay_expected: bool) -> Result<iroh::EndpointAddr> {
     let deadline = Instant::now() + ADDR_READY_TIMEOUT;
     let mut watcher = ep.watch_addr();
     loop {
         let addr = watcher.get();
-        if addr.relay_urls().next().is_some() || addr.ip_addrs().next().is_some() {
+        let shareable = if relay_expected {
+            addr.relay_urls().next().is_some()
+        } else {
+            addr.ip_addrs().next().is_some()
+        };
+        if shareable {
             return Ok(addr);
         }
         if Instant::now() >= deadline {
-            // Best effort: hand back the id-only descriptor; the peer may
-            // still reach us via address lookup or the relay.
-            return Ok(addr);
+            let what = if relay_expected {
+                "attach to an iroh relay (outbound TCP/443 to the relay URLs)"
+            } else {
+                "discover a direct address (--no-relay needs a routable UDP path)"
+            };
+            return Err(AppError::Traversal(format!(
+                "the p2p endpoint could not {what} within {}s; check the network \
+                 connectivity or pass --iroh-relay with a reachable relay",
+                ADDR_READY_TIMEOUT.as_secs()
+            )));
         }
         tokio::time::sleep(ADDR_POLL).await;
     }

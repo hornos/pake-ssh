@@ -137,7 +137,7 @@ async fn serve_once(
     // 2. ephemeral iroh endpoint (throwaway key per session)
     let ep =
         transport::make_endpoint(opts.no_relay, opts.iroh_relay.as_deref(), opts.pqc_only).await?;
-    let my_addr = transport::endpoint_addr(&ep).await?;
+    let my_addr = transport::endpoint_addr(&ep, !opts.no_relay).await?;
 
     // 3. Publish Msg1. v1: SPAKE2 (serve plays side B). v2: an ML-KEM-768
     //    encapsulation key; the PSK from the high-entropy code authenticates
@@ -676,7 +676,7 @@ pub async fn connect(opts: &ConnectOpts, factory: &dyn SignalingFactory) -> Resu
     // Ephemeral iroh endpoint (throwaway key per session).
     let ep =
         transport::make_endpoint(opts.no_relay, opts.iroh_relay.as_deref(), opts.pqc_only).await?;
-    let my_addr = transport::endpoint_addr(&ep).await?;
+    let my_addr = transport::endpoint_addr(&ep, !opts.no_relay).await?;
 
     eprintln!("pake-ssh: waiting for a host advertising code {}...", code);
 
