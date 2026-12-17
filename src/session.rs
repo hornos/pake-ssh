@@ -1146,6 +1146,7 @@ async fn client_session(
                 "loopback 127.0.0.1:{}",
                 l.local_addr().map(|a| a.port()).unwrap_or(0)
             ),
+            #[cfg(unix)]
             Ingress::Unix { path, .. } => format!("IPC {}", path.display()),
         },
     );
@@ -1162,6 +1163,7 @@ async fn client_session(
                 .await
                 .map(|(s, _)| Box::new(s) as BoxedIo)
                 .map_err(|e| AppError::Runtime(format!("local accept: {e}"))),
+            #[cfg(unix)]
             Ingress::Unix { listener, path } => {
                 let res = listener
                     .accept()
