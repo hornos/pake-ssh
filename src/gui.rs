@@ -187,6 +187,10 @@ async fn manager(
                     keep_alive: true,
                     json: false,
                     require_consent,
+                    // Key-gate the built-in backend when the user has an
+                    // authorized_keys; the GUI banner shows the resolved mode.
+                    auth_policy: crate::auth::AuthPolicy::Auto,
+                    authorized_keys: None,
                     fixed_code: None,
                     event_tx: Some(event_tx),
                     consent_tx: Some(consent_tx),

@@ -161,6 +161,7 @@ AEAD.
 | `transport` | The `iroh` endpoint lifecycle. |
 | `session` | `serve` / `connect` orchestration, bridging, SSH client hand-off. |
 | `backend` | Choosing between the system `sshd` and the built-in server. |
+| `auth` | SSH key-policy resolution for the built-in server (`authorized_keys` parsing, key gate). |
 | `builtin` | The in-memory `russh` SSH server. |
 | `proxy` | The `ssh` `ProxyCommand` helper. |
 | `gui` | The QuickSupport-style window (optional `gui` feature). |
@@ -190,7 +191,8 @@ it and bridges the tunnel to an SSH backend.
 pake-ssh serve [--backend auto|system|builtin] [--target ADDR:PORT] [--words N]
                [--ttl SECONDS] [--signaling nostr|wormhole|hybrid]
                [--relay URL]… [--iroh-relay URL] [--no-relay] [--keep-alive]
-               [--json] [--require-consent] [--auto-accept] [--no-pqc]
+               [--json] [--require-consent] [--auto-accept]
+               [--auth-policy auto|keys|code] [--authorized-keys PATH] [--no-pqc]
 ```
 
 | Flag | Default | Meaning |
@@ -207,6 +209,8 @@ pake-ssh serve [--backend auto|system|builtin] [--target ADDR:PORT] [--words N]
 | `--json` | off | Print machine-readable events on stdout ([§4.5](#45-json-events)). |
 | `--require-consent` | off | Ask before attaching the shell ([§4.6](#46-consent)). |
 | `--auto-accept` | off | Accept without a prompt (the default behaviour). Mutually exclusive with `--require-consent`. |
+| `--auth-policy <MODE>` | `auto` | Built-in backend SSH key policy ([§6.2](#62-builtin-backend)). `auto`: require publickey auth when an authorized_keys file with ≥1 valid entry exists; `keys`: require it, fail closed at startup otherwise; `code`: never require it. The `system` backend ignores both flags — sshd owns that policy. |
+| `--authorized-keys <PATH>` | `~/.ssh/authorized_keys` | Where the accepted public keys are read. Option prefixes are tolerated but not enforced. Per-session file resolution: `--keep-alive` re-reads it for every new code. |
 | `--no-pqc` | off | Use protocol v1 ([§7.4](#74-protocol-v1--no-pqc)). |
 
 Output: without `--json`, the code and status lines go to stderr in
@@ -223,7 +227,8 @@ exits, and returns `ssh`'s exit status.
 pake-ssh connect <CODE> [--signaling nostr|wormhole|hybrid] [--relay URL]…
                         [--iroh-relay URL] [--no-relay] [--ssh-bin PATH]
                         [--local-port PORT] [--strict-host-key no|accept-new|yes]
-                        [--user NAME] [--ssh-opt OPT]… [--no-pqc] [-- <SSH_ARGS>…]
+                        [--user NAME] [-i FILE]… [--identities-only]
+                        [--ssh-opt OPT]… [--no-pqc] [-- <SSH_ARGS>…]
 ```
 
 | Flag | Default | Meaning |
@@ -234,6 +239,8 @@ pake-ssh connect <CODE> [--signaling nostr|wormhole|hybrid] [--relay URL]…
 | `--local-port <PORT>` | `0` | Bind `127.0.0.1:PORT` for `ssh` instead of the Unix-socket `ProxyCommand`. `0` means "use the Unix socket". |
 | `--strict-host-key <POLICY>` | `no` | Host-key policy passed to `ssh`: `no`, `accept-new` or `yes`. With `accept-new` or `yes`, the built-in backend's advertised key is pinned ([§10.3](#103-host-key-pinning)). |
 | `--user <NAME>` | host's user | Overrides the username. |
+| `-i, --identity <FILE>` | agent + defaults | SSH identity file, forwarded to the local `ssh` as `-i` (inserted before the destination, ahead of `--ssh-opt` values). Missing file ⇒ usage error (exit 2) before signaling. Key-based login works without this flag: `ssh` offers the agent and default identities on its own. |
+| `--identities-only` | off | Adds `-o IdentitiesOnly=yes`: only `-i` files are tried, never the agent. |
 | `--ssh-opt <OPT>` | none | Extra argument inserted before the destination, for example `--ssh-opt=-tt`. May be repeated. |
 | `-- <SSH_ARGS>…` | none | Arguments placed after the destination, i.e. the remote command. |
 | `--no-pqc` | off | Use protocol v1. Required for a code with fewer than 10 words. |
@@ -257,7 +264,7 @@ it is already authenticated. Users do not run it directly.
 may be added in later versions; consumers must ignore them.
 
 ```json
-{"event":"ready","code":"4321-oatmeal-falcon-velvet-acorn-…","user":"alice","backend":"built-in ephemeral SSH (russh)","target":"","expires_in":180}
+{"event":"ready","code":"4321-oatmeal-falcon-velvet-acorn-…","user":"alice","backend":"built-in ephemeral SSH (russh)","target":"","expires_in":180,"auth":"code + ssh key (2 accepted)"}
 {"event":"connecting","peer_user":"bob","peer_os":"Ubuntu 24.04","peer_backend":""}
 {"event":"connected","peer_user":"bob","transport":"p2p-or-relay"}
 {"event":"disconnected","duration_secs":412}
@@ -266,7 +273,7 @@ may be added in later versions; consumers must ignore them.
 
 | Event | Fields | Meaning |
 |---|---|---|
-| `ready` | `code`, `user`, `backend`, `target`, `expires_in` | The code is valid. `backend` is a human-readable name; `target` is the `system` backend address or empty. |
+| `ready` | `code`, `user`, `backend`, `target`, `expires_in`, `auth` | The code is valid. `backend` is a human-readable name; `target` is the `system` backend address or empty. `auth` describes the built-in key policy (`code only`, `code + ssh key (N accepted)`) and is empty for the system backend. |
 | `connecting` | `peer_user`, `peer_os`, `peer_backend` | A helper completed the handshake and (if enabled) is awaiting consent. `peer_backend` is empty because the helper does not advertise one. |
 | `connected` | `peer_user`, `transport` | The QUIC stream was authenticated. `transport` is `direct` with `--no-relay`, otherwise `p2p-or-relay`. |
 | `disconnected` | `duration_secs` | The session ended. |
@@ -662,9 +669,20 @@ the authenticated stream. It never opens a TCP port.
 * **Host key:** a fresh Ed25519 key generated for each `serve` session and
   discarded afterwards. Its fingerprint and public key are sent to the helper
   inside the authenticated `Msg3` envelope.
-* **Authentication:** the `none` method is accepted unconditionally; all
-  access control happened in the handshake. Other authentication methods are
-  rejected.
+* **Authentication:** governed by `--auth-policy` with keys read from
+  `--authorized-keys` (default `~/.ssh/authorized_keys`), resolved per
+  session. Policy `code` (or `auto` with no usable file): the `none` method
+  is accepted and all access control happened in the handshake, other
+  methods are rejected. Policy `keys` (or `auto` with a file containing
+  ≥1 valid key): the server advertises only the `publickey` method;
+  russh verifies the signature over the session blob, and the handler
+  then requires the verified key's SHA-256 fingerprint to match an
+  authorized entry (the comment field is never compared, it is not on the
+  wire). A non-matching helper completes the PAKE layer but gets
+  `Permission denied (publickey)`; the code is not replayable because the
+  session still requires it. Option prefixes (`from=`, `command=`,
+  `no-pty`, …) are tolerated for parsing but not enforced — use the
+  `system` backend for per-key restrictions.
 * **Channels:** one session channel per connection. Interactive shell with a
   pseudo-terminal (`portable-pty`: PTY on Unix, ConPTY on Windows), window
   resize, and exec of `shell -c <command>` without a terminal.

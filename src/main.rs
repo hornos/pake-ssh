@@ -175,6 +175,8 @@ async fn serve_cmd(args: pake_ssh::cli::ServeArgs) -> Result<()> {
         json: args.json,
         // CLI serve is unattended by default; the GUI will default to on.
         require_consent: args.require_consent,
+        auth_policy: args.auth_policy,
+        authorized_keys: args.authorized_keys,
         fixed_code: None,
         event_tx: None,
         consent_tx: None,
@@ -206,6 +208,8 @@ async fn connect_cmd(args: pake_ssh::cli::ConnectArgs) -> Result<()> {
         user: args.user,
         ssh_opts: args.ssh_opts,
         ssh_args: args.ssh_args,
+        identity_files: args.identity,
+        identities_only: args.identities_only,
     };
     pake_ssh::session::connect(&opts, factory.as_ref()).await
 }

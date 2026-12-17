@@ -191,6 +191,8 @@ pake-ssh serve [--backend auto|system|builtin] [--target ADDR:PORT] [--words N]
 | `--json` | off | Print events as JSON on stdout; see [JSON events](#json-events). |
 | `--require-consent` | off | Ask before each helper gets access; see [Consent](#consent). |
 | `--auto-accept` | off | Do not ask (the default). Cannot be combined with `--require-consent`. |
+| `--auth-policy <MODE>` | `auto` | Built-in backend SSH key policy. `auto`: require a key from the authorized_keys file when one is found (`--authorized-keys`, else `~/.ssh/authorized_keys` with ≥1 key); otherwise the code alone suffices. `keys`: require keys, fail at startup without them. `code`: never require keys (original behavior). Ignored by the `system` backend, where sshd authenticates as usual. |
+| `--authorized-keys <PATH>` | `~/.ssh/authorized_keys` | The public keys helpers must prove ownership of. Option prefixes (`from=`, `command=`, …) are tolerated but not enforced — use `--backend system` for per-key restrictions. |
 | `--no-pqc` | off | Use the classical protocol; see above. |
 
 ### `pake-ssh connect <CODE>`
@@ -201,7 +203,8 @@ Connect to a host and run `ssh`.
 pake-ssh connect <CODE> [--signaling nostr|wormhole|hybrid] [--relay URL]…
                         [--iroh-relay URL] [--no-relay] [--ssh-bin PATH]
                         [--local-port PORT] [--strict-host-key no|accept-new|yes]
-                        [--user NAME] [--ssh-opt OPT]… [--no-pqc] [-- <SSH_ARGS>…]
+                        [--user NAME] [-i FILE]… [--identities-only]
+                        [--ssh-opt OPT]… [--no-pqc] [-- <SSH_ARGS>…]
 ```
 
 | Option | Default | Description |
@@ -211,6 +214,8 @@ pake-ssh connect <CODE> [--signaling nostr|wormhole|hybrid] [--relay URL]…
 | `--local-port <PORT>` | off | Expose the tunnel on `127.0.0.1:<PORT>` instead of a Unix socket. Needed on platforms without Unix sockets. |
 | `--strict-host-key <POLICY>` | `no` | `no`, `accept-new` or `yes`. With the latter two, the host key advertised by the built-in server is verified by `ssh`. |
 | `--user <NAME>` | the host's user | Log in as a different user. |
+| `-i, --identity <FILE>` | agent + defaults | SSH identity file, exactly like `ssh -i`. Repeatable. Key-based login works by default even without this: the local `ssh` offers your agent and `~/.ssh` keys, and the built-in server accepts them when its policy requires keys. |
+| `--identities-only` | off | Pass `IdentitiesOnly=yes` to ssh: try only the `-i` files, never the agent. |
 | `--ssh-opt <OPT>` | none | An extra option for `ssh`, inserted before the destination. Repeatable. Example: `--ssh-opt=-tt`. |
 | `-- <SSH_ARGS>…` | none | The remote command, passed to `ssh` after the destination. |
 
@@ -247,6 +252,34 @@ Allow shell access? [y/N]
 The name shown is what the helper's computer reports; it is protected against
 tampering by the handshake but is not proof of who the person is. The code
 itself is the proof.
+
+### SSH key login
+
+With the built-in backend the one-time code is the authenticator. If you
+want a second factor at the SSH layer — the same keys you already manage —
+put them in an `authorized_keys` file and `pake-ssh serve` picks them up
+automatically (`--auth-policy auto` is the default):
+
+```bash
+# host
+pake-ssh serve                     # uses ~/.ssh/authorized_keys when present
+pake-ssh serve --auth-policy keys  # fail closed if there are no keys
+```
+
+The ready banner then shows `auth: code + ssh key (N accepted)`. The
+helper logs in with ordinary key auth — its ssh agent or `~/.ssh` keys
+are offered automatically, or name one explicitly:
+
+```bash
+pake-ssh connect <CODE> -i ~/.ssh/id_ed25519_work
+```
+
+A helper whose key is not listed completes the PAKE handshake but is
+refused by the SSH layer (`Permission denied (publickey)`), so possession
+of the code alone is not enough in key mode. The `system` backend always
+defers to your real `sshd` and its own key policy. Option prefixes in
+`authorized_keys` (`from=`, `command=`, …) are tolerated but not enforced
+by the built-in server; use `--backend system` when you need them.
 
 ## Signaling
 
@@ -337,6 +370,7 @@ The complete analysis is in [SPEC.md, §13](SPEC.md#13-security-model-and-threat
 | Addresses and identities stay private | `iroh` addresses, usernames and host details are encrypted under a key derived from the handshake. |
 | Traffic is confidential and tamper-proof | QUIC with TLS 1.3, plus in the default mode a second AEAD layer keyed by the handshake. |
 | No listening ports | The built-in server listens on nothing. The helper's ingress is a Unix socket with a random name. |
+| Optional second factor: SSH key login | With an `authorized_keys` file present (default policy `auto`), the built-in server additionally requires a verified OpenSSH publickey signature from the helper. Possession of the code alone then no longer grants a shell — an attacker needs both. |
 
 ### Post-quantum properties of the default mode
 
@@ -408,7 +442,7 @@ status.
 front ends. Human-readable progress may still appear on stderr.
 
 ```json
-{"event":"ready","code":"4321-oatmeal-falcon-velvet-acorn-…","user":"alice","backend":"built-in ephemeral SSH (russh)","target":"","expires_in":180}
+{"event":"ready","code":"4321-oatmeal-falcon-velvet-acorn-…","user":"alice","backend":"built-in ephemeral SSH (russh)","target":"","expires_in":180,"auth":"code + ssh key (2 accepted)"}
 {"event":"connecting","peer_user":"bob","peer_os":"Ubuntu 24.04","peer_backend":""}
 {"event":"connected","peer_user":"bob","transport":"p2p-or-relay"}
 {"event":"disconnected","duration_secs":412}

@@ -11,6 +11,7 @@
 //! `ssh` client. A QuickSupport-style GUI is available with the `gui`
 //! feature. See SPEC.md for the full protocol and threat model.
 
+pub mod auth;
 pub mod backend;
 pub mod builtin;
 pub mod cli;

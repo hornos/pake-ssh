@@ -116,6 +116,16 @@ pub struct ServeArgs {
     #[arg(long)]
     pub require_consent: bool,
 
+    /// Built-in backend SSH key policy: `auto` (require keys when an
+    /// authorized_keys file exists), `keys` (require keys, fail closed) or
+    /// `code` (PAKE code alone). Ignored by the system backend.
+    #[arg(long, value_enum, default_value_t = crate::auth::AuthPolicy::Auto)]
+    pub auth_policy: crate::auth::AuthPolicy,
+
+    /// authorized_keys path (default: ~/.ssh/authorized_keys for auto).
+    #[arg(long, value_name = "PATH")]
+    pub authorized_keys: Option<std::path::PathBuf>,
+
     /// Accept an authenticated session without a consent prompt (CLI default).
     #[arg(long)]
     pub auto_accept: bool,
@@ -166,6 +176,17 @@ pub struct ConnectArgs {
     /// Extra arguments passed through to ssh after `--`.
     #[arg(last = true)]
     pub ssh_args: Vec<String>,
+
+    /// SSH identity file for the inner ssh client (repeatable, like `ssh
+    /// -i`). Key-based login works by default even without this: the ssh
+    /// agent and ~/.ssh default identities are used. Ignored by the
+    /// built-in backend unless the host enabled key auth (--auth-policy).
+    #[arg(short = 'i', long = "identity", value_name = "FILE")]
+    pub identity: Vec<String>,
+
+    /// Only use the -i files (and explicitly named keys), never the agent.
+    #[arg(long)]
+    pub identities_only: bool,
 
     /// Extra ssh options inserted before the destination (repeatable,
     /// e.g. --ssh-opt=-tt to force a PTY).

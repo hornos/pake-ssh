@@ -102,6 +102,8 @@ exit 0
         keep_alive: false,
         json: false,
         require_consent: false,
+        auth_policy: pake_ssh::auth::AuthPolicy::Code,
+        authorized_keys: None,
         fixed_code: Some(code.clone()),
         event_tx: None,
         consent_tx: None,
@@ -118,6 +120,8 @@ exit 0
         user: Some("testuser".into()),
         ssh_opts: Vec::new(),
         ssh_args: Vec::new(),
+        identity_files: Vec::new(),
+        identities_only: false,
     };
 
     let serve_fut = serve(&serve_opts, &net.serve);
@@ -224,6 +228,8 @@ exit 0
         keep_alive: false,
         json: false,
         require_consent: false,
+        auth_policy: pake_ssh::auth::AuthPolicy::Code,
+        authorized_keys: None,
         fixed_code: Some(code.clone()),
         event_tx: None,
         consent_tx: None,
@@ -239,6 +245,8 @@ exit 0
         user: Some("testuser".into()),
         ssh_opts: Vec::new(),
         ssh_args: Vec::new(),
+        identity_files: Vec::new(),
+        identities_only: false,
     };
 
     let serve_fut = serve(&serve_opts, &net.serve);
@@ -281,6 +289,8 @@ async fn pqc_only_rejects_a_short_code_before_any_network_io() {
             keep_alive: false,
             json: false,
             require_consent: false,
+            auth_policy: pake_ssh::auth::AuthPolicy::Code,
+            authorized_keys: None,
             fixed_code: Some(short.clone()),
             event_tx: None,
             consent_tx: None,
@@ -303,6 +313,8 @@ async fn pqc_only_rejects_a_short_code_before_any_network_io() {
             user: None,
             ssh_opts: Vec::new(),
             ssh_args: Vec::new(),
+            identity_files: Vec::new(),
+            identities_only: false,
         },
         &net.connect,
     )
@@ -325,6 +337,8 @@ async fn pqc_only_rejects_a_short_code_before_any_network_io() {
             user: None,
             ssh_opts: Vec::new(),
             ssh_args: Vec::new(),
+            identity_files: Vec::new(),
+            identities_only: false,
         },
         &net.connect,
     )
@@ -360,6 +374,8 @@ async fn wrong_code_is_auth_failure_exit_4() {
         keep_alive: false,
         json: false,
         require_consent: false,
+        auth_policy: pake_ssh::auth::AuthPolicy::Code,
+        authorized_keys: None,
         fixed_code: Some(code.clone()),
         event_tx: None,
         consent_tx: None,
@@ -377,6 +393,8 @@ async fn wrong_code_is_auth_failure_exit_4() {
         user: None,
         ssh_opts: Vec::new(),
         ssh_args: Vec::new(),
+        identity_files: Vec::new(),
+        identities_only: false,
     };
 
     let serve_fut = serve(&serve_opts, &net.serve);
@@ -430,6 +448,8 @@ async fn builtin_backend_real_ssh_exec() {
         keep_alive: false,
         json: false,
         require_consent: false,
+        auth_policy: pake_ssh::auth::AuthPolicy::Code,
+        authorized_keys: None,
         fixed_code: Some(code.clone()),
         event_tx: None,
         consent_tx: None,
@@ -451,6 +471,8 @@ async fn builtin_backend_real_ssh_exec() {
             "printf".into(),
             format!("builtin-exec-ok > {}", marker.display()),
         ],
+        identity_files: Vec::new(),
+        identities_only: false,
     };
 
     let serve_fut = serve(&serve_opts, &net.serve);
@@ -492,6 +514,8 @@ async fn builtin_backend_real_ssh_pty_exec() {
         keep_alive: false,
         json: false,
         require_consent: false,
+        auth_policy: pake_ssh::auth::AuthPolicy::Code,
+        authorized_keys: None,
         fixed_code: Some(code.clone()),
         event_tx: None,
         consent_tx: None,
@@ -510,6 +534,8 @@ async fn builtin_backend_real_ssh_pty_exec() {
             "printf".into(),
             format!("builtin-pty-ok > {}", marker.display()),
         ],
+        identity_files: Vec::new(),
+        identities_only: false,
     };
 
     let serve_fut = serve(&serve_opts, &net.serve);
@@ -532,4 +558,124 @@ async fn builtin_backend_real_ssh_pty_exec() {
     let content = std::fs::read_to_string(&marker).expect("marker file exists");
     assert_eq!(content, "builtin-pty-ok");
     let _ = std::fs::remove_file(&marker);
+}
+
+/// `--auth-policy keys`: the built-in server requires publickey auth against
+/// the given authorized_keys file. A helper presenting the matching `-i`
+/// identity gets its command executed; a helper without a key fails with
+/// ssh's own "Permission denied" (255) even though the PAKE layer completed
+/// — code possession alone is no longer sufficient in this mode.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn builtin_backend_key_auth() {
+    let base = std::env::temp_dir().join(format!("pake-ssh-keytest-{}", std::process::id()));
+    std::fs::create_dir_all(&base).unwrap();
+    let key = base.join("id_ed25519");
+    let ak = base.join("authorized_keys");
+    let marker = base.join("key-auth-marker.txt");
+    let _ = std::fs::remove_file(&marker);
+    let _ = std::fs::remove_file(&key);
+    let _ = std::fs::remove_file(&ak);
+
+    // A real ed25519 identity, generated by the same ssh-keygen the
+    // users rely on — also proves wire-format compatibility.
+    let st = std::process::Command::new("ssh-keygen")
+        .args(["-q", "-t", "ed25519", "-N", "", "-f"])
+        .arg(&key)
+        .status()
+        .expect("ssh-keygen available");
+    assert!(st.success(), "ssh-keygen failed");
+    std::fs::copy(base.join("id_ed25519.pub"), &ak).unwrap();
+    #[cfg(unix)]
+    std::fs::set_permissions(&key, std::os::unix::fs::PermissionsExt::from_mode(0o600)).unwrap();
+
+    // Point the ssh ProxyCommand at the real CLI binary (current_exe is the
+    // test harness under `cargo test`).
+    std::env::set_var("PAKE_SSH_PROXY_BIN", env!("CARGO_BIN_EXE_pake-ssh"));
+
+    // --- session 1: the right key authenticates -------------------------
+    let code = PakeCode::parse("8881-acorn-panda-falcon").unwrap();
+    let net = MockNetwork::new();
+    let serve_opts = ServeOpts {
+        backend: BackendMode::Builtin,
+        target: "127.0.0.1:22".parse().unwrap(),
+        words: 3,
+        pqc_only: false,
+        ttl: Duration::from_secs(60),
+        no_relay: true,
+        iroh_relay: None,
+        keep_alive: false,
+        json: false,
+        require_consent: false,
+        auth_policy: pake_ssh::auth::AuthPolicy::Keys,
+        authorized_keys: Some(ak.clone()),
+        fixed_code: Some(code.clone()),
+        event_tx: None,
+        consent_tx: None,
+    };
+    let connect_opts = ConnectOpts {
+        code: code.to_string(),
+        no_relay: true,
+        iroh_relay: None,
+        pqc_only: false,
+        ssh_bin: "ssh".into(),
+        local_port: 0,
+        strict_host_key: StrictHostKey::No,
+        user: None,
+        ssh_opts: vec!["-o".into(), "BatchMode=yes".into()],
+        ssh_args: vec![
+            "printf".into(),
+            format!("key-auth-ok > {}", marker.display()),
+        ],
+        identity_files: vec![key.to_string_lossy().into_owned()],
+        identities_only: true,
+    };
+    let (serve_res, connect_res) = tokio::time::timeout(Duration::from_secs(90), async {
+        tokio::join!(
+            serve(&serve_opts, &net.serve),
+            connect(&connect_opts, &net.connect)
+        )
+    })
+    .await
+    .expect("key-auth session completed within 90s");
+    connect_res.expect("key-authenticated connect failed");
+    serve_res.expect("serve (key policy) failed");
+    assert_eq!(std::fs::read_to_string(&marker).unwrap(), "key-auth-ok");
+
+    // --- session 2: no identity presented -> auth failure ---------------
+    let code2 = PakeCode::parse("8882-acorn-panda-falcon").unwrap();
+    let net2 = MockNetwork::new();
+    let serve_opts2 = ServeOpts {
+        fixed_code: Some(code2.clone()),
+        ..serve_opts
+    };
+    let connect_opts2 = ConnectOpts {
+        code: code2.to_string(),
+        // No identity files; ssh would otherwise try the agent.
+        identity_files: Vec::new(),
+        identities_only: true,
+        ..connect_opts
+    };
+    let (serve_res2, connect_res2) = tokio::time::timeout(Duration::from_secs(90), async {
+        tokio::join!(
+            serve(&serve_opts2, &net2.serve),
+            connect(&connect_opts2, &net2.connect)
+        )
+    })
+    .await
+    .expect("keyless session ended within 90s");
+    // PAKE completes (the code was right), but ssh refuses to run anything:
+    // Permission denied (publickey). The client surfaces ssh's failure.
+    let err = connect_res2.expect_err("keyless connect must fail under --auth-policy keys");
+    assert_eq!(err.exit_code(), 1, "unexpected: {err}");
+    assert!(err.to_string().contains("255"), "unexpected: {err}");
+    // The session itself still tears down cleanly on the host.
+    match serve_res2 {
+        Ok(()) => {}
+        Err(e) => assert!(
+            matches!(e, AppError::Runtime(_)),
+            "unexpected serve error: {e}"
+        ),
+    }
+
+    let _ = std::fs::remove_dir_all(&base);
 }

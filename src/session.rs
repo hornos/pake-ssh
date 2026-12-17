@@ -20,6 +20,7 @@ use ml_kem::{KeyExport, MlKem768};
 use spake2::{Ed25519Group, Identity, Password, Spake2};
 use std::collections::HashSet;
 use std::net::SocketAddr;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
@@ -64,6 +65,12 @@ pub struct ServeOpts {
     pub keep_alive: bool,
     pub json: bool,
     pub require_consent: bool,
+    /// Built-in backend SSH key policy (see `crate::auth`). Ignored by the
+    /// `system` backend, where sshd authenticates as usual.
+    pub auth_policy: crate::auth::AuthPolicy,
+    /// Explicit `authorized_keys` path; default discovery is
+    /// `~/.ssh/authorized_keys` (auto policy only).
+    pub authorized_keys: Option<std::path::PathBuf>,
     /// Protocol v2: ML-KEM-768 + ≥128-bit PSK, strict PQ TLS, app-layer
     /// AEAD over QUIC, PQ-pinned SSH KEX/cipher. Fails closed.
     pub pqc_only: bool,
@@ -120,6 +127,15 @@ async fn serve_once(
         Backend::Builtin => Some(crate::builtin::generate_host_key().map_err(AppError::Runtime)?),
         Backend::System(_) => None,
     };
+    // Resolve the SSH key policy per session: --keep-alive should notice an
+    // authorized_keys that appeared (or changed) between sessions. Only the
+    // builtin backend enforces it; the system backend defers to sshd.
+    let builtin_auth = Arc::new(match backend {
+        Backend::Builtin => {
+            crate::auth::resolve(opts.auth_policy, opts.authorized_keys.as_deref())?
+        }
+        Backend::System(_) => crate::auth::BuiltinAuth::code_only(),
+    });
 
     // 1. one-time code + signaling room
     let code = match &opts.fixed_code {
@@ -207,6 +223,10 @@ async fn serve_once(
             Backend::Builtin => String::new(),
         },
         expires_in: opts.ttl.as_secs(),
+        auth: match backend {
+            Backend::Builtin => builtin_auth.describe(),
+            Backend::System(_) => String::new(),
+        },
     };
     emit_event(opts, ready_event);
 
@@ -468,7 +488,7 @@ async fn serve_once(
             let host_key =
                 builtin_host_key.expect("builtin host key was generated at session start");
             let joined = tokio::io::join(reader, writer);
-            crate::builtin::run(joined, &username, host_key, opts.pqc_only).await
+            crate::builtin::run(joined, &username, host_key, opts.pqc_only, builtin_auth).await
         }
     };
 
@@ -498,6 +518,9 @@ pub enum SessionEvent {
         backend: String,
         target: String,
         expires_in: u64,
+        /// Built-in backend key policy summary, e.g. `code only` or
+        /// `code + ssh key (3 accepted)`; empty for the system backend.
+        auth: String,
     },
     /// A helper completed the PAKE handshake (pre-consent).
     Connecting {
@@ -538,12 +561,14 @@ impl SessionEvent {
                 backend,
                 target,
                 expires_in,
+                auth,
             } => {
                 obj.insert("code".into(), code.clone().into());
                 obj.insert("user".into(), user.clone().into());
                 obj.insert("backend".into(), backend.clone().into());
                 obj.insert("target".into(), target.clone().into());
                 obj.insert("expires_in".into(), (*expires_in).into());
+                obj.insert("auth".into(), auth.clone().into());
             }
             SessionEvent::Connecting {
                 peer_user,
@@ -579,12 +604,21 @@ impl SessionEvent {
                 user,
                 backend,
                 expires_in,
+                auth,
                 ..
-            } => format!(
-                "pake-ssh {VERSION} — share this one-time code:\n\n    {code}\n\n    \
-                 user: {user}   backend: {backend}\n    expires in {expires_in}s\n\
-                 waiting for incoming connection..."
-            ),
+            } => {
+                let auth_line = if auth.is_empty() {
+                    String::new()
+                } else {
+                    format!("   auth: {auth}\n    ")
+                };
+                format!(
+                    "pake-ssh {VERSION} — share this one-time code:\n\n    {code}\n\n    \
+                     user: {user}   backend: {backend}\n    \
+                     {auth_line}expires in {expires_in}s\n\
+                     waiting for incoming connection..."
+                )
+            }
             SessionEvent::Connecting {
                 peer_user, peer_os, ..
             } => {
@@ -642,6 +676,13 @@ pub struct ConnectOpts {
     pub iroh_relay: Option<String>,
     /// Must match the host's mode; the default requires a ≥10-word code.
     pub pqc_only: bool,
+    /// SSH identity files (`-i`): forwarded verbatim to the local `ssh`
+    /// client and inserted before the destination, ahead of `ssh_opts`.
+    /// Empty means the client uses its agent and default identities.
+    pub identity_files: Vec<String>,
+    /// When true, pass `-o IdentitiesOnly=yes` so the agent's other keys
+    /// are not tried (use with a non-empty `identity_files`).
+    pub identities_only: bool,
     pub ssh_bin: String,
     pub local_port: u16,
     pub strict_host_key: StrictHostKey,
@@ -1182,6 +1223,18 @@ async fn client_session(
     }
     for a in ssh_extra.drain(..) {
         cmd.arg(a);
+    }
+    // Identity files come before the destination and before user --ssh-opt
+    // values (OpenSSH tries -i keys first). A missing file is a usage error
+    // caught in main.rs too; we re-check so embedders cannot pass junk.
+    if opts.identities_only {
+        cmd.arg("-o").arg("IdentitiesOnly=yes");
+    }
+    for id in &opts.identity_files {
+        if !std::path::Path::new(id).exists() {
+            return Err(AppError::Usage(format!("identity file `{id}` not found")));
+        }
+        cmd.arg("-i").arg(id);
     }
     for a in &opts.ssh_opts {
         cmd.arg(a);

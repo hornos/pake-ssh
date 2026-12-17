@@ -6,12 +6,15 @@
 //! advertised (fingerprint + OpenSSH public line) inside the PAKE-encrypted
 //! `Msg3` envelope so the client can pin it.
 //!
-//! Authentication accepts the SSH `none` method unconditionally: channel
-//! access is already gated by the PAKE exchange (wrong codes never complete
-//! the handshake, and the stream-bind token ties the QUIC connection to the
-//! session keys), so SSH-layer credentials would add friction without
-//! security. The server spawns the current user's default login shell with
-//! full PTY support (`SIGWINCH` via `portable-pty`, ConPTY on Windows).
+//! Authentication follows the resolved `crate::auth` policy: with no
+//! `authorized_keys` configured the SSH `none` method is accepted
+//! (channel access is already gated by the PAKE exchange — wrong codes
+//! never complete the handshake, and the stream-bind token ties the QUIC
+//! connection to the session keys). When keys are configured the server
+//! requires a verified OpenSSH publickey signature against them, so
+//! `ssh -i`-style key login works by default. The server spawns the
+//! current user's default login shell with full PTY support
+//! (`SIGWINCH` via `portable-pty`, ConPTY on Windows).
 
 use crate::error::{AppError, Result as AppResult};
 use portable_pty::{Child, CommandBuilder, MasterPty, PtySize};
@@ -28,6 +31,8 @@ use tokio::sync::{mpsc, oneshot};
 /// and there is at most ever one connection, on the authenticated stream.
 pub struct BuiltinServer {
     pub username: String,
+    /// Resolved key gate (see `crate::auth`).
+    pub auth: Arc<crate::auth::BuiltinAuth>,
 }
 
 impl russh::server::Server for BuiltinServer {
@@ -36,6 +41,8 @@ impl russh::server::Server for BuiltinServer {
     fn new_client(&mut self, _addr: Option<std::net::SocketAddr>) -> Self::Handler {
         SessionHandler {
             username: self.username.clone(),
+            auth: self.auth.clone(),
+            authenticated_with: None,
             channel: None,
             pty: None,
             env: Vec::new(),
@@ -53,6 +60,10 @@ impl russh::server::Server for BuiltinServer {
 /// Per-connection state: the spawned process and its I/O plumbing.
 pub struct SessionHandler {
     username: String,
+    /// Resolved key gate shared with the server factory.
+    auth: Arc<crate::auth::BuiltinAuth>,
+    /// Which method completed authentication (`"none"` or `"publickey"`).
+    authenticated_with: Option<String>,
     channel: Option<ChannelId>,
     /// (cols, rows) if a PTY was requested before the shell/exec.
     pty: Option<(u16, u16)>,
@@ -90,11 +101,19 @@ pub async fn run(
     username: &str,
     host_key: PrivateKey,
     pqc_only: bool,
+    auth: Arc<crate::auth::BuiltinAuth>,
 ) -> AppResult<()> {
     let mut config = SshConfig {
         keys: vec![host_key],
-        // Zero-friction: the "none" probe OpenSSH sends first is accepted
-        // because the transport is already PAKE-authenticated.
+        // Code-only: the "none" probe OpenSSH sends first is accepted
+        // because the transport is already PAKE-authenticated. With keys
+        // configured, advertise publickey only so the client does not
+        // wander into password/keyboard-interactive prompts.
+        methods: if auth.require_keys {
+            russh::MethodSet::from(&[russh::MethodKind::PublicKey][..])
+        } else {
+            russh::MethodSet::from(&[russh::MethodKind::None][..])
+        },
         auth_rejection_time: Duration::from_secs(1),
         auth_rejection_time_initial: Some(Duration::ZERO),
         inactivity_timeout: None,
@@ -117,6 +136,7 @@ pub async fn run(
     }
     let mut server = BuiltinServer {
         username: username.to_string(),
+        auth,
     };
     let handler = russh::server::Server::new_client(&mut server, None);
     let running = russh::server::run_stream(Arc::new(config), stream, handler)
@@ -152,22 +172,61 @@ impl Handler for SessionHandler {
     type Error = SshError;
 
     async fn auth_none(&mut self, _user: &str) -> Result<Auth, Self::Error> {
-        // The SSH transport rides on the PAKE-authenticated iroh stream;
-        // SSH-layer credentials are redundant here (spec §6.2).
+        // Code-only policy (spec §6.2): the SSH transport rides on the
+        // PAKE-authenticated iroh stream, so `none` is accepted.
+        // When keys are configured, `none` must bounce so OpenSSH falls
+        // through to the publickey method.
+        if self.auth.require_keys {
+            return Ok(Auth::Reject {
+                proceed_with_methods: Some(russh::MethodSet::from(
+                    &[russh::MethodKind::PublicKey][..],
+                )),
+                partial_success: false,
+            });
+        }
+        self.authenticated_with = Some("none".into());
         Ok(Auth::Accept)
+    }
+
+    async fn auth_publickey_offered(
+        &mut self,
+        _user: &str,
+        offer: russh::server::PublicKeyOffer<'_>,
+    ) -> Result<Auth, Self::Error> {
+        // Unsigned probe: answer only for listed keys so the client does
+        // not waste signature attempts (and each rejection costs a
+        // `auth_rejection_time` second).
+        if self.auth.accepts(offer.public_key) {
+            Ok(Auth::Accept)
+        } else {
+            Ok(Auth::Reject {
+                proceed_with_methods: None,
+                partial_success: false,
+            })
+        }
     }
 
     async fn auth_publickey(
         &mut self,
         _user: &str,
-        _key: russh::server::VerifiedPublicKey<'_>,
+        key: russh::server::VerifiedPublicKey<'_>,
     ) -> std::result::Result<Auth, Self::Error> {
-        // Deliberately not accepted: an attacker who somehow reached this
-        // stream still has no PAKE-derived key confirmation.
-        Ok(Auth::Reject {
-            proceed_with_methods: None,
-            partial_success: false,
-        })
+        // russh has already verified the signature over the session blob
+        // and confirmed key ownership; the allowlist check is what remains.
+        if self.auth.accepts(key.public_key) {
+            self.authenticated_with = Some("publickey".into());
+            let fp = key
+                .public_key
+                .fingerprint(russh::keys::HashAlg::Sha256)
+                .to_string();
+            eprintln!("pake-ssh: helper authenticated with ssh key {fp}");
+            Ok(Auth::Accept)
+        } else {
+            Ok(Auth::Reject {
+                proceed_with_methods: None,
+                partial_success: false,
+            })
+        }
     }
 
     async fn channel_open_session(
